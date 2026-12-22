@@ -12,6 +12,8 @@ CREATE TABLE candles (
     first_ts_ms bigint  NOT NULL,
     last_ts_ms  bigint  NOT NULL,
     closed      boolean NOT NULL,
+    -- a trade for this candle arrived after it was closed and is missing from it
+    incomplete  boolean NOT NULL DEFAULT false,
     PRIMARY KEY (exchange, symbol, interval, open_ms)
 );
 
@@ -32,4 +34,10 @@ CREATE TABLE builder_state (
     snapshot jsonb  NOT NULL,
     saved_ms bigint NOT NULL,
     PRIMARY KEY (exchange, symbol)
+);
+
+-- When each feed was last known to be alive, so a restart can tell how long the data stopped.
+CREATE TABLE feed_state (
+    exchange text   PRIMARY KEY,
+    alive_ms bigint NOT NULL
 );

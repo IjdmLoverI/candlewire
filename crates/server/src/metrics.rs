@@ -31,6 +31,10 @@ pub struct Metrics {
     pub gaps: Counter,
     pub candles_written: Counter,
     pub write_errors: Counter,
+    pub rejected_future: Counter,
+    pub late_dropped: Counter,
+    pub ws_lagged: Counter,
+    pub ws_closed_slow: Counter,
 }
 
 pub fn get() -> &'static Metrics {
@@ -41,7 +45,7 @@ pub fn get() -> &'static Metrics {
 /// The counters as Prometheus text.
 pub fn render() -> String {
     let m = get();
-    let rows: [(&str, &str, u64); 9] = [
+    let rows: [(&str, &str, u64); 13] = [
         (
             "candlewire_trades_total",
             "Trades used to build candles.",
@@ -86,6 +90,26 @@ pub fn render() -> String {
             "candlewire_write_errors_total",
             "Failed database batches.",
             m.write_errors.get(),
+        ),
+        (
+            "candlewire_rejected_future_total",
+            "Trades refused because they were stamped in the future.",
+            m.rejected_future.get(),
+        ),
+        (
+            "candlewire_late_dropped_total",
+            "Candles that lost a trade because it arrived too late.",
+            m.late_dropped.get(),
+        ),
+        (
+            "candlewire_ws_lagged_total",
+            "Live candles skipped for slow browsers.",
+            m.ws_lagged.get(),
+        ),
+        (
+            "candlewire_ws_closed_slow_total",
+            "Browser connections closed because a write stalled.",
+            m.ws_closed_slow.get(),
         ),
     ];
     let mut out = String::new();

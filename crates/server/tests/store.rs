@@ -41,9 +41,10 @@ async fn all_candles(
         .candles(exchange, symbol, interval, None, 1000)
         .await
         .unwrap();
-    rows.sort_by_key(|(c, _)| c.open_ms);
+    rows.sort_by_key(|c| c.candle.open_ms);
     rows.into_iter()
-        .map(|(c, closed)| {
+        .map(|x| {
+            let (c, closed) = (x.candle, x.closed);
             (
                 c.open_ms,
                 c.open.to_string(),
@@ -80,11 +81,7 @@ async fn batches_are_upserted_and_a_closed_candle_stays_closed() {
         .await
         .unwrap()
         .into_iter()
-        .map(|(candle, _)| ExCandle {
-            exchange: ex.into(),
-            candle,
-            closed: false,
-        })
+        .map(|c| ExCandle::new(ex, c.candle, false))
         .collect();
     store
         .write_batch(&Batch {
@@ -110,13 +107,22 @@ async fn history_paging_and_gaps() {
     for ev in feed(ex, &trades) {
         e.on_event(ev);
     }
-    e.on_event(FeedEvent::Gap {
-        exchange: ex.into(),
-        symbols: vec!["ETH/USD".into()],
-        from_ms: T0 + 10_000,
-        to_ms: T0 + 20_000,
-        reason: "disconnected".into(),
-    });
+    e.on_event_at(
+        FeedEvent::Disconnected {
+            exchange: ex.into(),
+            symbols: vec!["ETH/USD".into()],
+            at_ms: T0 + 10_000,
+            reason: "test".into(),
+        },
+        T0 + 15_000,
+    );
+    e.on_event_at(
+        FeedEvent::Connected {
+            exchange: ex.into(),
+            at_ms: T0 + 20_000,
+        },
+        T0 + 20_000,
+    );
     e.tick(T0 + 200_000);
     store.write_batch(&e.take_batch()).await.unwrap();
 
@@ -126,7 +132,9 @@ async fn history_paging_and_gaps() {
         .unwrap();
     assert_eq!(first.len(), 30);
     assert!(
-        first.windows(2).all(|w| w[0].0.open_ms > w[1].0.open_ms),
+        first
+            .windows(2)
+            .all(|w| w[0].candle.open_ms > w[1].candle.open_ms),
         "newest first"
     );
     let second = store
@@ -134,12 +142,12 @@ async fn history_paging_and_gaps() {
             ex,
             "ETH/USD",
             Interval::Second,
-            Some(first[29].0.open_ms),
+            Some(first[29].candle.open_ms),
             30,
         )
         .await
         .unwrap();
-    assert_eq!(second[0].0.open_ms, first[29].0.open_ms - 1000);
+    assert_eq!(second[0].candle.open_ms, first[29].candle.open_ms - 1000);
     assert_eq!(
         store
             .candles(ex, "ETH/USD", Interval::Minute, None, 10)
@@ -168,7 +176,7 @@ async fn a_restart_from_the_database_loses_and_doubles_nothing() {
     for ev in feed("ref", &trades) {
         straight.on_event(ev);
     }
-    let mut want = straight.final_batch().candles;
+    let mut want = straight.final_batch(T0 + 600_000).candles;
     want.sort_by_key(|c| (c.candle.interval, c.candle.open_ms));
 
     // Run 1 stops after 250 trades and is dropped without any shutdown step (like a crash after its last commit).
@@ -191,7 +199,10 @@ async fn a_restart_from_the_database_loses_and_doubles_nothing() {
     for ev in feed(ex, &trades[200..]) {
         run2.on_event(ev);
     }
-    store.write_batch(&run2.final_batch()).await.unwrap();
+    store
+        .write_batch(&run2.final_batch(T0 + 600_000))
+        .await
+        .unwrap();
 
     for interval in Interval::ALL {
         let got = store
@@ -204,7 +215,7 @@ async fn a_restart_from_the_database_loses_and_doubles_nothing() {
             .collect();
         assert_eq!(got.len(), expected.len(), "{interval:?}");
         for (g, w) in got.iter().rev().zip(expected) {
-            assert_eq!(g.0, w.candle, "{interval:?} {}", w.candle.open_ms);
+            assert_eq!(g.candle, w.candle, "{interval:?} {}", w.candle.open_ms);
         }
     }
 }

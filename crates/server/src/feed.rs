@@ -26,21 +26,16 @@ pub enum FeedEvent {
         exchange: String,
         trade: Trade,
     },
+    /// The first readable frame arrived on a new connection: the subscription works.
     Connected {
         exchange: String,
         at_ms: i64,
     },
+    /// The connection is gone. `at_ms` is when the last frame arrived, so it is when the data stopped.
     Disconnected {
         exchange: String,
-        at_ms: i64,
-        reason: String,
-    },
-    /// No data from `from_ms` to `to_ms` for these symbols of this exchange.
-    Gap {
-        exchange: String,
         symbols: Vec<String>,
-        from_ms: i64,
-        to_ms: i64,
+        at_ms: i64,
         reason: String,
     },
 }
@@ -106,6 +101,9 @@ enum End {
     Lost(String),
 }
 
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// Runs until `cancel` fires. Sends events to `tx`; stops if the receiver is gone.
 pub async fn run_feed(
     exchange: Arc<dyn Exchange>,
@@ -116,9 +114,8 @@ pub async fn run_feed(
     let name = exchange.name().to_owned();
     let mut jitter = Jitter::new();
     let mut attempt: u32 = 0;
-    // Start of the current outage; `None` while connected or before the first connection.
+    // When data last stopped. Set when a connection ends, kept while reconnects keep failing.
     let mut lost_at: Option<i64> = None;
-    let mut ever_connected = false;
 
     loop {
         if cancel.is_cancelled() {
@@ -143,31 +140,7 @@ pub async fn run_feed(
                     }
                 }
                 if subscribed {
-                    let connected_ms = now_ms();
-                    info!(exchange = %name, url = %cfg.url, "connected");
-                    if let Some(from) = lost_at.take() {
-                        let gap = FeedEvent::Gap {
-                            exchange: name.clone(),
-                            symbols: cfg.symbols.clone(),
-                            from_ms: from,
-                            to_ms: connected_ms,
-                            reason: "disconnected".into(),
-                        };
-                        if tx.send(gap).await.is_err() {
-                            return;
-                        }
-                    }
-                    ever_connected = true;
-                    if tx
-                        .send(FeedEvent::Connected {
-                            exchange: name.clone(),
-                            at_ms: connected_ms,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                    info!(exchange = %name, url = %cfg.url, "connected, waiting for the first frame");
                     let end = read_loop(
                         &*exchange,
                         &cfg,
@@ -193,20 +166,15 @@ pub async fn run_feed(
         match end {
             End::Cancelled => return,
             End::Lost(reason) => {
-                let at = lost_at.unwrap_or_else(now_ms);
-                if ever_connected {
-                    lost_at.get_or_insert(at);
-                }
+                let at = *lost_at.get_or_insert_with(now_ms);
                 warn!(exchange = %name, %reason, attempt, "connection lost");
-                if tx
-                    .send(FeedEvent::Disconnected {
-                        exchange: name.clone(),
-                        at_ms: at,
-                        reason,
-                    })
-                    .await
-                    .is_err()
-                {
+                let event = FeedEvent::Disconnected {
+                    exchange: name.clone(),
+                    symbols: cfg.symbols.clone(),
+                    at_ms: at,
+                    reason,
+                };
+                if tx.send(event).await.is_err() {
                     return;
                 }
                 let pause = backoff_delay(cfg.backoff_min, cfg.backoff_max, attempt, jitter.unit());
@@ -221,9 +189,6 @@ pub async fn run_feed(
     }
 }
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 async fn read_loop(
     exchange: &dyn Exchange,
     cfg: &FeedConfig,
@@ -234,7 +199,8 @@ async fn read_loop(
     lost_at: &mut Option<i64>,
 ) -> End {
     let mut bad_in_a_row: u32 = 0;
-    let mut last_frame_ms = now_ms();
+    let mut last_frame_ms = lost_at.unwrap_or_else(now_ms);
+    let mut got_first = false;
     loop {
         let next = tokio::select! {
             () = cancel.cancelled() => return End::Cancelled,
@@ -255,16 +221,20 @@ async fn read_loop(
             }
             Ok(Some(Ok(frame))) => frame,
         };
-        last_frame_ms = now_ms();
         match frame {
             Ws::Text(text) => match exchange.parse(text.as_str()) {
-                Ok(Message::Trades(trades)) => {
+                Ok(message) => {
                     bad_in_a_row = 0;
-                    for trade in trades {
+                    let now = now_ms();
+                    last_frame_ms = now;
+                    if !got_first {
+                        got_first = true;
+                        *lost_at = None;
+                        info!(exchange = %name, "first frame read, subscription works");
                         if tx
-                            .send(FeedEvent::Trade {
+                            .send(FeedEvent::Connected {
                                 exchange: name.to_owned(),
-                                trade,
+                                at_ms: now,
                             })
                             .await
                             .is_err()
@@ -272,12 +242,29 @@ async fn read_loop(
                             return End::Cancelled;
                         }
                     }
+                    if let Message::Trades(trades) = message {
+                        for trade in trades {
+                            if tx
+                                .send(FeedEvent::Trade {
+                                    exchange: name.to_owned(),
+                                    trade,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return End::Cancelled;
+                            }
+                        }
+                    }
                 }
-                Ok(Message::Alive) => bad_in_a_row = 0,
                 Err(e) => {
                     bad_in_a_row += 1;
                     crate::metrics::get().parse_errors.inc();
-                    debug!(exchange = %name, error = %e, "unreadable frame");
+                    if let crate::exchange::ParseError::Exchange(text) = &e {
+                        warn!(exchange = %name, error = %text, "the exchange reported an error");
+                    } else {
+                        debug!(exchange = %name, error = %e, "unreadable frame");
+                    }
                     if bad_in_a_row >= cfg.max_bad_frames {
                         *lost_at = Some(last_frame_ms);
                         return End::Lost(format!("{bad_in_a_row} unreadable frames in a row"));

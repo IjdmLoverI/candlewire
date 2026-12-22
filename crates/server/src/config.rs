@@ -15,6 +15,12 @@ pub struct Config {
     pub replay_trades_per_sec: u32,
     /// Replay file (JSON lines of trades). Empty means generated trades.
     pub replay_file: Option<String>,
+    /// Play the replay file once with its own times and ids (for tests), instead of shifting it to now.
+    pub replay_fixed: bool,
+    /// Stop after the replay file is played. For tests.
+    pub exit_when_done: bool,
+    pub allow_webhooks: bool,
+    pub telegram_token: Option<String>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -25,6 +31,11 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> T {
     var(name)
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
+}
+
+fn flag(name: &str) -> bool {
+    var(name)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn list(name: &str, default: &str) -> Vec<String> {
@@ -50,6 +61,10 @@ impl Config {
             retention_1m_days: number("CANDLEWIRE_RETENTION_1M_DAYS", 90),
             replay_trades_per_sec: number("CANDLEWIRE_REPLAY_RATE", 20),
             replay_file: var("CANDLEWIRE_REPLAY_FILE"),
+            replay_fixed: flag("CANDLEWIRE_REPLAY_FIXED"),
+            exit_when_done: flag("CANDLEWIRE_EXIT_WHEN_DONE"),
+            allow_webhooks: flag("CANDLEWIRE_ALLOW_WEBHOOKS"),
+            telegram_token: var("CANDLEWIRE_TELEGRAM_TOKEN"),
         }
     }
 }

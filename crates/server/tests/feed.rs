@@ -136,30 +136,20 @@ async fn a_dropped_connection_reconnects_and_reports_an_honest_gap() {
             FeedEvent::Trade { .. } => "trade",
             FeedEvent::Connected { .. } => "connected",
             FeedEvent::Disconnected { .. } => "disconnected",
-            FeedEvent::Gap { .. } => "gap",
         })
         .collect();
     assert_eq!(
         kinds,
-        [
-            "connected",
-            "trade",
-            "disconnected",
-            "gap",
-            "connected",
-            "trade"
-        ]
+        ["connected", "trade", "disconnected", "connected", "trade"]
     );
-    let FeedEvent::Gap {
-        from_ms,
-        to_ms,
-        symbols,
-        ..
-    } = &events[3]
-    else {
-        panic!("no gap")
+    // The outage starts when the last frame arrived and names the symbols it hides.
+    let FeedEvent::Disconnected { at_ms, symbols, .. } = &events[2] else {
+        panic!("no disconnect")
     };
-    assert!(from_ms < to_ms);
+    let FeedEvent::Connected { at_ms: back, .. } = &events[3] else {
+        panic!("no reconnect")
+    };
+    assert!(at_ms < back);
     assert_eq!(symbols, &["BTC/USD".to_owned()]);
 }
 

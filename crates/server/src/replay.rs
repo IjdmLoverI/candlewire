@@ -82,6 +82,8 @@ pub struct ReplayConfig {
     pub trades_per_sec: u32,
     pub file: Option<String>,
     pub seed: u64,
+    /// With a file: play it once with its own times and ids, at `trades_per_sec`, then return.
+    pub fixed: bool,
 }
 
 /// Sends replay trades with current timestamps until cancelled. Trade ids continue from the
@@ -99,6 +101,9 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
     }
     if let Some(path) = &cfg.file {
         match tokio::fs::read_to_string(path).await {
+            Ok(text) if cfg.fixed => {
+                return run_file_fixed(&text, cfg.trades_per_sec, tx, cancel).await
+            }
             Ok(text) => return run_file(&text, tx, cancel).await,
             Err(e) => {
                 warn!(%path, error = %e, "cannot read the replay file, using generated trades")
@@ -196,6 +201,43 @@ async fn run_file(text: &str, tx: mpsc::Sender<FeedEvent>, cancel: CancellationT
         tokio::select! {
             () = cancel.cancelled() => return,
             () = tokio::time::sleep(Duration::from_millis(u64::try_from(span - (last - first)).unwrap_or(0))) => {}
+        }
+    }
+}
+
+/// Plays a recorded file once, with its own times and ids, at about `rate` trades per second.
+async fn run_file_fixed(
+    text: &str,
+    rate: u32,
+    tx: mpsc::Sender<FeedEvent>,
+    cancel: CancellationToken,
+) {
+    let mut trades: Vec<Trade> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    trades.sort_by_key(|t| t.ts_ms);
+    info!(
+        trades = trades.len(),
+        rate, "replay: recorded trades with their own times"
+    );
+    let per_chunk = usize::try_from((rate / 20).max(1)).unwrap_or(1);
+    for chunk in trades.chunks(per_chunk) {
+        for trade in chunk {
+            if tx
+                .send(FeedEvent::Trade {
+                    exchange: EXCHANGE.into(),
+                    trade: trade.clone(),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
 }

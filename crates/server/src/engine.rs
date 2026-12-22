@@ -2,22 +2,25 @@
 //! collects what must be saved, and hands it out in batches.
 //!
 //! [`Engine`] itself is plain synchronous code, so tests drive it with fake time.
-//! [`run_engine`] wraps it in a Tokio task with timers and a clean shutdown.
+//! [`run_engine`] wraps it in a Tokio task. The database is written by a separate task
+//! ([`run_writer`]), so a slow or dead database never stops the engine from reading trades.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use candlewire_core::{BuilderConfig, Candle, CandleBuilder, Interval, Rejected, Snapshot};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::{interval, MissedTickBehavior};
-use tokio_util::sync::CancellationToken;
+use tokio::time::{interval, timeout, MissedTickBehavior};
 use tracing::{error, info, warn};
 
 use crate::feed::FeedEvent;
 use crate::metrics;
 use crate::now_ms;
+use crate::status::Status;
 use crate::store::Store;
 
 /// A candle together with the exchange it came from.
@@ -28,9 +31,23 @@ pub struct ExCandle {
     pub candle: Candle,
     /// `false` while the candle can still change.
     pub closed: bool,
+    /// `true` when a trade for this candle arrived too late and is missing from it.
+    pub incomplete: bool,
+}
+
+impl ExCandle {
+    pub fn new(exchange: impl Into<String>, candle: Candle, closed: bool) -> Self {
+        Self {
+            exchange: exchange.into(),
+            candle,
+            closed,
+            incomplete: false,
+        }
+    }
 }
 
 /// A period with no data, kept so the API can say "nothing here" instead of showing a flat line.
+/// While an outage lasts the row is written again and again with a later `to_ms`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GapRow {
     pub exchange: String,
@@ -40,22 +57,33 @@ pub struct GapRow {
     pub reason: String,
 }
 
+type SeriesKey = (String, String);
+type CandleKey = (String, String, Interval, i64);
+
 /// Everything to write in one database transaction.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Batch {
     pub candles: Vec<ExCandle>,
     pub gaps: Vec<GapRow>,
     pub states: Vec<(String, String, Snapshot)>,
+    /// When each exchange feed was last known to be alive.
+    pub alive: Vec<(String, i64)>,
+    /// Candles that lost a late trade.
+    pub incomplete: Vec<CandleKey>,
 }
 
 impl Batch {
     pub fn is_empty(&self) -> bool {
-        self.candles.is_empty() && self.gaps.is_empty() && self.states.is_empty()
+        self.candles.is_empty()
+            && self.gaps.is_empty()
+            && self.states.is_empty()
+            && self.alive.is_empty()
+            && self.incomplete.is_empty()
     }
 
-    /// Puts `newer` on top of `self`: the newest version of each candle and state wins.
+    /// Puts `newer` on top of `self`: the newest version of each candle, gap, state and time wins.
     pub fn merge(&mut self, newer: Batch) {
-        let mut candles: HashMap<(String, String, Interval, i64), ExCandle> = HashMap::new();
+        let mut candles: HashMap<CandleKey, ExCandle> = HashMap::new();
         for c in self.candles.drain(..).chain(newer.candles) {
             candles.insert(
                 (
@@ -68,8 +96,12 @@ impl Batch {
             );
         }
         self.candles = candles.into_values().collect();
-        self.gaps.extend(newer.gaps);
-        let mut states: HashMap<(String, String), Snapshot> = HashMap::new();
+        let mut gaps: HashMap<(String, String, i64), GapRow> = HashMap::new();
+        for g in self.gaps.drain(..).chain(newer.gaps) {
+            gaps.insert((g.exchange.clone(), g.symbol.clone(), g.from_ms), g);
+        }
+        self.gaps = gaps.into_values().collect();
+        let mut states: HashMap<SeriesKey, Snapshot> = HashMap::new();
         for (e, s, snap) in self.states.drain(..).chain(newer.states) {
             states.insert((e, s), snap);
         }
@@ -77,26 +109,114 @@ impl Batch {
             .into_iter()
             .map(|((e, s), snap)| (e, s, snap))
             .collect();
+        let alive: HashMap<String, i64> = self.alive.drain(..).chain(newer.alive).collect();
+        self.alive = alive.into_iter().collect();
+        let marks: HashSet<CandleKey> = self.incomplete.drain(..).chain(newer.incomplete).collect();
+        self.incomplete = marks.into_iter().collect();
+    }
+
+    /// Drops the oldest closed candles when more than `max` are waiting (the database has been away for long).
+    pub fn trim(&mut self, max: usize) {
+        if self.candles.len() > max {
+            self.candles
+                .sort_by_key(|c| (!c.closed, std::cmp::Reverse(c.candle.open_ms)));
+            let dropped = self.candles.len() - max;
+            self.candles.truncate(max);
+            error!(
+                dropped,
+                "the database is away for too long; the oldest waiting candles were dropped"
+            );
+        }
     }
 }
 
-type Key = (String, String);
+/// Engine settings beyond the candle rules.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineConfig {
+    pub builder: BuilderConfig,
+    /// Trades stamped further ahead than this (against the exchange clock estimate) are refused.
+    pub max_future_ms: i64,
+    /// After a (re)connect, quiet candles are not closed by the wall clock for this long, so the
+    /// trades the exchange repeats on subscribe can still be read.
+    pub settle_ms: i64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            builder: BuilderConfig::default(),
+            max_future_ms: 10_000,
+            settle_ms: 3_000,
+        }
+    }
+}
+
+/// Estimates how far the host clock is ahead of the exchange clock: the smallest recent
+/// (arrival time - trade time). Repeated old trades give large values and are ignored by the minimum.
+#[derive(Debug, Default)]
+struct Offset {
+    samples: VecDeque<i64>,
+}
+
+impl Offset {
+    fn sample(&mut self, latency_ms: i64, max_future_ms: i64) {
+        if (-max_future_ms..=600_000).contains(&latency_ms) {
+            self.samples.push_back(latency_ms);
+            if self.samples.len() > 30 {
+                self.samples.pop_front();
+            }
+        }
+    }
+
+    fn get(&self) -> Option<i64> {
+        self.samples.iter().min().copied()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Link {
+    connected: bool,
+    settle_until_ms: i64,
+}
 
 pub struct Engine {
-    cfg: BuilderConfig,
-    builders: HashMap<Key, CandleBuilder>,
-    restored: HashMap<Key, Snapshot>,
-    dirty_series: HashSet<Key>,
-    pending: HashMap<(String, String, Interval, i64), ExCandle>,
+    cfg: EngineConfig,
+    builders: HashMap<SeriesKey, CandleBuilder>,
+    restored: HashMap<SeriesKey, Snapshot>,
+    dirty_series: HashSet<SeriesKey>,
+    pending: HashMap<CandleKey, ExCandle>,
+    incomplete: HashSet<CandleKey>,
     gaps: Vec<GapRow>,
+    /// Outages that have not ended: (exchange, symbol) -> start.
+    open_gaps: HashMap<SeriesKey, (i64, String)>,
+    links: HashMap<String, Link>,
+    offsets: HashMap<String, Offset>,
+    alive: HashMap<String, i64>,
     live: Option<broadcast::Sender<ExCandle>>,
+    status: Option<Arc<Status>>,
+    window: (u64, u64, i64),
 }
 
 impl Engine {
     /// `restored` are the saved snapshots from the database, if any.
     pub fn new(
-        cfg: BuilderConfig,
-        restored: HashMap<Key, Snapshot>,
+        builder: BuilderConfig,
+        restored: HashMap<SeriesKey, Snapshot>,
+        live: Option<broadcast::Sender<ExCandle>>,
+    ) -> Self {
+        Self::with_config(
+            EngineConfig {
+                builder,
+                ..EngineConfig::default()
+            },
+            restored,
+            live,
+        )
+    }
+
+    pub fn with_config(
+        cfg: EngineConfig,
+        restored: HashMap<SeriesKey, Snapshot>,
         live: Option<broadcast::Sender<ExCandle>>,
     ) -> Self {
         Self {
@@ -105,39 +225,104 @@ impl Engine {
             restored,
             dirty_series: HashSet::new(),
             pending: HashMap::new(),
+            incomplete: HashSet::new(),
             gaps: Vec::new(),
+            open_gaps: HashMap::new(),
+            links: HashMap::new(),
+            offsets: HashMap::new(),
+            alive: HashMap::new(),
             live,
+            status: None,
+            window: (0, 0, 0),
         }
     }
 
-    /// Records a gap for every restored series that was silent for longer than the lateness allowance,
-    /// so a restart does not look like a quiet market.
-    pub fn note_restart(&mut self, now_ms: i64) {
-        let threshold = self.cfg.lateness_ms.saturating_mul(2);
-        for ((exchange, symbol), snap) in &self.restored {
-            if let Some(clock) = snap.clock_ms {
-                if now_ms.saturating_sub(clock) > threshold {
-                    metrics::get().gaps.inc();
-                    self.gaps.push(GapRow {
-                        exchange: exchange.clone(),
-                        symbol: symbol.clone(),
-                        from_ms: clock,
-                        to_ms: now_ms,
-                        reason: "restart".into(),
-                    });
+    /// Reports connection state and last trade time to `status`.
+    pub fn with_status(mut self, status: Arc<Status>) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Call once at start with the saved "last alive" times. If a feed was away for longer than the
+    /// lateness allowance, an outage starts now for all its symbols and lasts until the feed answers again.
+    pub fn resume(&mut self, alive: HashMap<String, i64>, now_ms: i64) {
+        let threshold = self.cfg.builder.lateness_ms;
+        for (exchange, at) in &alive {
+            if now_ms - at > threshold {
+                let symbols: Vec<String> = self
+                    .restored
+                    .keys()
+                    .filter(|(e, _)| e == exchange)
+                    .map(|(_, s)| s.clone())
+                    .collect();
+                for symbol in symbols {
+                    self.begin_gap(exchange, &symbol, *at, "restart");
                 }
+            }
+            self.links.entry(exchange.clone()).or_default().connected = false;
+        }
+        self.alive = alive;
+    }
+
+    fn begin_gap(&mut self, exchange: &str, symbol: &str, from_ms: i64, reason: &str) {
+        let key = (exchange.to_owned(), symbol.to_owned());
+        if self.open_gaps.contains_key(&key) {
+            return;
+        }
+        metrics::get().gaps.inc();
+        self.open_gaps.insert(key, (from_ms, reason.to_owned()));
+        self.gaps.push(GapRow {
+            exchange: exchange.to_owned(),
+            symbol: symbol.to_owned(),
+            from_ms,
+            to_ms: from_ms,
+            reason: reason.to_owned(),
+        });
+    }
+
+    fn end_gaps(&mut self, exchange: &str, at_ms: i64) {
+        let keys: Vec<SeriesKey> = self
+            .open_gaps
+            .keys()
+            .filter(|(e, _)| e == exchange)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some((from_ms, reason)) = self.open_gaps.remove(&key) {
+                self.gaps.push(GapRow {
+                    exchange: key.0,
+                    symbol: key.1,
+                    from_ms,
+                    to_ms: at_ms.max(from_ms),
+                    reason,
+                });
             }
         }
     }
 
-    fn builder(&mut self, exchange: &str, symbol: &str) -> &mut CandleBuilder {
+    fn exchange_now(&self, exchange: &str, wall_ms: i64) -> i64 {
+        wall_ms
+            - self
+                .offsets
+                .get(exchange)
+                .and_then(Offset::get)
+                .unwrap_or(0)
+    }
+
+    fn builder(&mut self, exchange: &str, symbol: &str, wall_ms: i64) -> &mut CandleBuilder {
         let key = (exchange.to_owned(), symbol.to_owned());
-        let cfg = self.cfg;
+        let cfg = self.cfg.builder;
+        let ceiling = self.exchange_now(exchange, wall_ms) + self.cfg.max_future_ms;
         let restored = &mut self.restored;
         self.builders
             .entry(key.clone())
             .or_insert_with(|| match restored.remove(&key) {
-                Some(snapshot) => CandleBuilder::restore(symbol, cfg, snapshot),
+                Some(snapshot) => {
+                    let mut b = CandleBuilder::restore(symbol, cfg, snapshot);
+                    // A saved clock that is ahead of the real time must not make new trades late.
+                    b.clamp_clock(ceiling);
+                    b
+                }
                 None => CandleBuilder::new(symbol, cfg),
             })
     }
@@ -149,11 +334,7 @@ impl Engine {
             candle.interval,
             candle.open_ms,
         );
-        let item = ExCandle {
-            exchange: exchange.to_owned(),
-            candle,
-            closed,
-        };
+        let item = ExCandle::new(exchange, candle, closed);
         if let Some(live) = &self.live {
             // No receiver is fine; a slow receiver is handled by the channel itself.
             let _ = live.send(item.clone());
@@ -169,55 +350,100 @@ impl Engine {
     }
 
     pub fn on_event(&mut self, event: FeedEvent) {
+        self.on_event_at(event, now_ms());
+    }
+
+    /// Handles one event. `wall_ms` is the host clock now.
+    pub fn on_event_at(&mut self, event: FeedEvent, wall_ms: i64) {
         match event {
-            FeedEvent::Trade { exchange, trade } => {
-                let symbol = trade.symbol.clone();
-                let outcome = self.builder(&exchange, &symbol).on_trade(&trade);
-                let m = metrics::get();
-                match outcome.rejected {
-                    None => m.trades.inc(),
-                    Some(Rejected::Duplicate) => m.rejected_duplicate.inc(),
-                    Some(Rejected::Late) => m.rejected_late.inc(),
-                    Some(Rejected::Invalid) => m.rejected_invalid.inc(),
-                }
-                if outcome.rejected.is_none() {
-                    self.dirty_series.insert((exchange.clone(), symbol));
-                }
-                for c in outcome.updated {
-                    self.push(&exchange, c, false);
-                }
-                for c in outcome.closed {
-                    self.push(&exchange, c, true);
-                }
-            }
-            FeedEvent::Gap {
+            FeedEvent::Trade { exchange, trade } => self.on_trade(exchange, trade, wall_ms),
+            FeedEvent::Disconnected {
                 exchange,
                 symbols,
-                from_ms,
-                to_ms,
-                reason,
+                at_ms,
+                ..
             } => {
+                metrics::get().reconnects.inc();
+                if let Some(status) = &self.status {
+                    status.disconnected(&exchange, at_ms);
+                }
+                self.links.entry(exchange.clone()).or_default().connected = false;
                 for symbol in symbols {
-                    metrics::get().gaps.inc();
-                    self.gaps.push(GapRow {
-                        exchange: exchange.clone(),
-                        symbol,
-                        from_ms,
-                        to_ms,
-                        reason: reason.clone(),
-                    });
+                    self.begin_gap(&exchange, &symbol, at_ms, "disconnected");
                 }
             }
-            FeedEvent::Disconnected { .. } => metrics::get().reconnects.inc(),
-            FeedEvent::Connected { .. } => {}
+            FeedEvent::Connected { exchange, at_ms } => {
+                if let Some(status) = &self.status {
+                    status.connected(&exchange, at_ms);
+                }
+                let link = self.links.entry(exchange.clone()).or_default();
+                link.connected = true;
+                link.settle_until_ms = wall_ms + self.cfg.settle_ms;
+                self.alive.insert(exchange.clone(), wall_ms);
+                self.end_gaps(&exchange, at_ms);
+            }
         }
     }
 
-    /// Closes candles of quiet markets. `now_ms` is Unix milliseconds.
-    pub fn tick(&mut self, now_ms: i64) {
+    fn on_trade(&mut self, exchange: String, trade: candlewire_core::Trade, wall_ms: i64) {
+        let max_future = self.cfg.max_future_ms;
+        let estimate = self.exchange_now(&exchange, wall_ms);
+        if trade.ts_ms > estimate + max_future {
+            metrics::get().rejected_future.inc();
+            warn!(%exchange, symbol = %trade.symbol, ahead_ms = trade.ts_ms - estimate, "trade stamped in the future, refused (is the host clock right?)");
+            return;
+        }
+        self.offsets
+            .entry(exchange.clone())
+            .or_default()
+            .sample(wall_ms - trade.ts_ms, max_future);
+        if let Some(status) = &self.status {
+            status.trade(&exchange, trade.ts_ms);
+        }
+        let symbol = trade.symbol.clone();
+        let outcome = self.builder(&exchange, &symbol, wall_ms).on_trade(&trade);
+        let m = metrics::get();
+        self.window.1 += 1;
+        match outcome.rejected {
+            None => m.trades.inc(),
+            Some(Rejected::Duplicate) => m.rejected_duplicate.inc(),
+            Some(Rejected::Late) => {
+                m.rejected_late.inc();
+                self.window.0 += 1;
+            }
+            Some(Rejected::Invalid) => m.rejected_invalid.inc(),
+        }
+        for (interval, open_ms) in &outcome.lost {
+            m.late_dropped.inc();
+            self.incomplete
+                .insert((exchange.clone(), symbol.clone(), *interval, *open_ms));
+        }
+        if outcome.rejected.is_none() {
+            self.dirty_series.insert((exchange.clone(), symbol));
+        }
+        for c in outcome.updated {
+            self.push(&exchange, c, false);
+        }
+        for c in outcome.closed {
+            self.push(&exchange, c, true);
+        }
+    }
+
+    /// Closes candles of quiet markets by the exchange's clock (host clock minus the measured offset).
+    /// Skipped for a feed that is down or has just reconnected. `wall_ms` is Unix milliseconds.
+    pub fn tick(&mut self, wall_ms: i64) {
         let mut closed: Vec<(String, Candle)> = Vec::new();
+        let links = &self.links;
+        let offsets = &self.offsets;
         for ((exchange, _), builder) in &mut self.builders {
-            for c in builder.close_due(now_ms) {
+            let held = links
+                .get(exchange)
+                .is_some_and(|l| !l.connected || wall_ms < l.settle_until_ms);
+            if held {
+                continue;
+            }
+            let now = wall_ms - offsets.get(exchange).and_then(Offset::get).unwrap_or(0);
+            for c in builder.close_due(now) {
                 closed.push((exchange.clone(), c));
             }
         }
@@ -225,6 +451,31 @@ impl Engine {
             self.dirty_series
                 .insert((exchange.clone(), c.symbol.clone()));
             self.push(&exchange, c, true);
+        }
+    }
+
+    /// Once a second: extends open outages, records that connected feeds are alive, watches the late share.
+    pub fn housekeeping(&mut self, wall_ms: i64) {
+        for ((exchange, symbol), (from_ms, reason)) in &self.open_gaps {
+            self.gaps.push(GapRow {
+                exchange: exchange.clone(),
+                symbol: symbol.clone(),
+                from_ms: *from_ms,
+                to_ms: wall_ms,
+                reason: reason.clone(),
+            });
+        }
+        for (exchange, link) in &self.links {
+            if link.connected {
+                self.alive.insert(exchange.clone(), wall_ms);
+            }
+        }
+        if wall_ms - self.window.2 >= 60_000 {
+            let (late, total, _) = self.window;
+            if late > 10 && late * 20 > total {
+                warn!(late, total, "many trades arrive too late; the host clock may be wrong or the engine is overloaded");
+            }
+            self.window = (0, 0, wall_ms);
         }
     }
 
@@ -245,89 +496,175 @@ impl Engine {
             candles: self.pending.drain().map(|(_, v)| v).collect(),
             gaps: std::mem::take(&mut self.gaps),
             states,
+            alive: self.alive.iter().map(|(e, t)| (e.clone(), *t)).collect(),
+            incomplete: self.incomplete.drain().collect(),
         }
     }
 
-    /// Snapshots of every series, for the final write at shutdown.
-    pub fn final_batch(&mut self) -> Batch {
+    /// The last batch at a clean stop: open candles and states of every series. Nothing is closed early.
+    pub fn final_batch(&mut self, wall_ms: i64) -> Batch {
+        self.housekeeping(wall_ms);
         for key in self.builders.keys() {
             self.dirty_series.insert(key.clone());
         }
-        // Open candles are written as they are; nothing is closed early.
-        for ((exchange, _), b) in self.builders.iter() {
+        for ((exchange, _), b) in &self.builders {
             for c in b.snapshot().candles {
                 let key = (exchange.clone(), c.symbol.clone(), c.interval, c.open_ms);
-                self.pending.entry(key).or_insert(ExCandle {
-                    exchange: exchange.clone(),
-                    candle: c,
-                    closed: false,
-                });
+                self.pending
+                    .entry(key)
+                    .or_insert(ExCandle::new(exchange.clone(), c, false));
             }
         }
         self.take_batch()
     }
 }
 
-/// Runs the engine until `cancel` fires, then drains the queue and writes a final batch.
-pub async fn run_engine(
-    mut engine: Engine,
-    mut rx: mpsc::Receiver<FeedEvent>,
-    store: Option<Arc<Store>>,
-    cancel: CancellationToken,
-) {
-    let mut tick = interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut flush = interval(Duration::from_secs(1));
-    flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut carry = Batch::default();
-    engine.note_restart(now_ms());
+type SinkFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            event = rx.recv() => match event {
-                Some(event) => {
-                    engine.on_event(event);
-                    if engine.pending_len() >= 500 {
-                        write(&store, &mut engine, &mut carry).await;
-                    }
-                }
-                None => break,
-            },
-            _ = tick.tick() => engine.tick(now_ms()),
-            _ = flush.tick() => write(&store, &mut engine, &mut carry).await,
-        }
-    }
+/// Where batches go. The real one is [`Store`]; tests use one that can fail and stall.
+pub trait BatchSink: Send + Sync {
+    fn write<'a>(&'a self, batch: &'a Batch) -> SinkFuture<'a>;
+}
 
-    rx.close();
-    while let Some(event) = rx.recv().await {
-        engine.on_event(event);
+impl BatchSink for Store {
+    fn write<'a>(&'a self, batch: &'a Batch) -> SinkFuture<'a> {
+        Box::pin(async move { self.write_batch(batch).await.map_err(|e| e.to_string()) })
     }
-    let last = engine.final_batch();
-    carry.merge(last);
-    if let Some(store) = &store {
-        match store.write_batch(&carry).await {
-            Ok(()) => info!(candles = carry.candles.len(), "final write done"),
-            Err(e) => error!(error = %e, "final write failed"),
+}
+
+/// How long one database write may take, and how long to wait before trying again.
+#[derive(Debug, Clone, Copy)]
+pub struct WriterConfig {
+    pub write_timeout: Duration,
+    pub retry_pause: Duration,
+    /// Attempts for the last batch after shutdown began.
+    pub final_attempts: u32,
+}
+
+impl Default for WriterConfig {
+    fn default() -> Self {
+        Self {
+            write_timeout: Duration::from_secs(10),
+            retry_pause: Duration::from_secs(1),
+            final_attempts: 3,
         }
     }
 }
 
-async fn write(store: &Option<Arc<Store>>, engine: &mut Engine, carry: &mut Batch) {
-    let batch = engine.take_batch();
-    carry.merge(batch);
-    let Some(store) = store else {
-        *carry = Batch::default();
-        return;
-    };
-    if carry.is_empty() {
+const MAX_WAITING_CANDLES: usize = 200_000;
+
+/// Writes batches one at a time. A failed or slow write is retried while the engine keeps running.
+/// Returns `false` if the very last batch could not be written.
+pub async fn run_writer(
+    sink: Arc<dyn BatchSink>,
+    mut rx: mpsc::Receiver<Batch>,
+    cfg: WriterConfig,
+) -> bool {
+    while let Some(batch) = rx.recv().await {
+        let mut attempts_after_close = 0;
+        loop {
+            match timeout(cfg.write_timeout, sink.write(&batch)).await {
+                Ok(Ok(())) => {
+                    break;
+                }
+                Ok(Err(e)) => warn!(error = %e, "database write failed"),
+                Err(_) => warn!(timeout = ?cfg.write_timeout, "database write timed out"),
+            }
+            metrics::get().write_errors.inc();
+            if rx.is_closed() {
+                attempts_after_close += 1;
+                if attempts_after_close >= cfg.final_attempts {
+                    error!("the last batch could not be written");
+                    return false;
+                }
+            }
+            tokio::time::sleep(cfg.retry_pause).await;
+        }
+    }
+    true
+}
+
+/// Runs the engine until the feed channel closes, then writes a last batch through the writer.
+/// Returns `false` if the last write failed.
+pub async fn run_engine(
+    mut engine: Engine,
+    mut rx: mpsc::Receiver<FeedEvent>,
+    sink: Option<Arc<dyn BatchSink>>,
+    writer_cfg: WriterConfig,
+) -> bool {
+    let mut tick = interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut flush = interval(Duration::from_secs(1));
+    flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let (wtx, wrx) = mpsc::channel::<Batch>(1);
+    let writer = sink.map(|s| tokio::spawn(run_writer(s, wrx, writer_cfg)));
+    let mut backlog = Batch::default();
+    let has_writer = writer.is_some();
+
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => {
+                    engine.on_event(event);
+                    if engine.pending_len() >= 500 {
+                        hand_over(&mut engine, &mut backlog, &wtx, has_writer);
+                    }
+                }
+                None => break,
+            },
+            // The wall clock only moves candles when the queue is empty: after a stall the queued
+            // trades must be read first, or they would all look late.
+            _ = tick.tick() => if rx.is_empty() { engine.tick(now_ms()) },
+            _ = flush.tick() => {
+                engine.housekeeping(now_ms());
+                hand_over(&mut engine, &mut backlog, &wtx, has_writer);
+            }
+        }
+    }
+
+    let last = engine.final_batch(now_ms());
+    backlog.merge(last);
+    let mut ok = true;
+    if has_writer {
+        // The writer takes the last batch when it is done with an earlier one. If the database is
+        // dead it never is, so do not wait for ever.
+        let sent = timeout(
+            Duration::from_secs(20),
+            wtx.send(std::mem::take(&mut backlog)),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            ok = false;
+        }
+    }
+    drop(wtx);
+    if let Some(w) = writer {
+        ok &= w.await.unwrap_or(false);
+    }
+    info!(ok, "engine stopped");
+    ok
+}
+
+/// Moves what changed into the backlog and offers it to the writer without waiting.
+fn hand_over(
+    engine: &mut Engine,
+    backlog: &mut Batch,
+    wtx: &mpsc::Sender<Batch>,
+    has_writer: bool,
+) {
+    backlog.merge(engine.take_batch());
+    if !has_writer {
+        *backlog = Batch::default();
         return;
     }
-    match store.write_batch(carry).await {
-        Ok(()) => *carry = Batch::default(),
-        Err(e) => {
-            metrics::get().write_errors.inc();
-            warn!(error = %e, kept = carry.candles.len(), "write failed, will retry with the next batch");
+    backlog.trim(MAX_WAITING_CANDLES);
+    if backlog.is_empty() {
+        return;
+    }
+    match wtx.try_send(std::mem::take(backlog)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(b) | mpsc::error::TrySendError::Closed(b)) => {
+            *backlog = b
         }
     }
 }

@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::Row;
 
-use crate::engine::{Batch, GapRow};
+use crate::engine::{Batch, ExCandle, GapRow};
 use crate::metrics;
 use crate::now_ms;
 
@@ -109,6 +109,22 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        for (exchange, symbol, interval, open_ms) in &batch.incomplete {
+            sqlx::query("UPDATE candles SET incomplete = true WHERE exchange = $1 AND symbol = $2 AND interval = $3 AND open_ms = $4")
+                .bind(exchange)
+                .bind(symbol)
+                .bind(interval.as_str())
+                .bind(open_ms)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (exchange, alive_ms) in &batch.alive {
+            sqlx::query("INSERT INTO feed_state (exchange, alive_ms) VALUES ($1, $2) ON CONFLICT (exchange) DO UPDATE SET alive_ms = GREATEST(feed_state.alive_ms, EXCLUDED.alive_ms)")
+                .bind(exchange)
+                .bind(alive_ms)
+                .execute(&mut *tx)
+                .await?;
+        }
         for g in &batch.gaps {
             sqlx::query(
                 "INSERT INTO gaps (exchange, symbol, from_ms, to_ms, reason) VALUES ($1, $2, $3, $4, $5)
@@ -169,9 +185,9 @@ impl Store {
         interval: Interval,
         before_ms: Option<i64>,
         limit: i64,
-    ) -> Result<Vec<(Candle, bool)>, StoreError> {
+    ) -> Result<Vec<ExCandle>, StoreError> {
         let rows = sqlx::query(
-            "SELECT open_ms, open, high, low, close, volume, trades, first_ts_ms, last_ts_ms, closed FROM candles
+            "SELECT open_ms, open, high, low, close, volume, trades, first_ts_ms, last_ts_ms, closed, incomplete FROM candles
              WHERE exchange = $1 AND symbol = $2 AND interval = $3 AND open_ms < $4
              ORDER BY open_ms DESC LIMIT $5",
         )
@@ -183,7 +199,17 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
-            .map(|r| row_to_candle(r, symbol, interval))
+            .map(|r| row_to_candle(r, exchange, symbol, interval))
+            .collect()
+    }
+
+    /// When each feed was last known to be alive, from the last run.
+    pub async fn load_alive(&self) -> Result<HashMap<String, i64>, StoreError> {
+        let rows = sqlx::query("SELECT exchange, alive_ms FROM feed_state")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("exchange")?, r.try_get("alive_ms")?)))
             .collect()
     }
 
@@ -239,12 +265,14 @@ impl Store {
 
 fn row_to_candle(
     r: &PgRow,
+    exchange: &str,
     symbol: &str,
     interval: Interval,
-) -> Result<(Candle, bool), StoreError> {
+) -> Result<ExCandle, StoreError> {
     let trades: i32 = r.try_get("trades")?;
-    Ok((
-        Candle {
+    Ok(ExCandle {
+        exchange: exchange.to_owned(),
+        candle: Candle {
             symbol: symbol.to_owned(),
             interval,
             open_ms: r.try_get("open_ms")?,
@@ -257,6 +285,7 @@ fn row_to_candle(
             first_ts_ms: r.try_get("first_ts_ms")?,
             last_ts_ms: r.try_get("last_ts_ms")?,
         },
-        r.try_get("closed")?,
-    ))
+        closed: r.try_get("closed")?,
+        incomplete: r.try_get("incomplete")?,
+    })
 }
