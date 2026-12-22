@@ -196,6 +196,8 @@ pub struct AlertService {
 
 impl AlertService {
     pub async fn load(store: Store, delivery: Delivery) -> Result<Self, StoreError> {
+        // Webhooks and Telegram use HTTPS, which needs the TLS provider chosen.
+        crate::install_crypto();
         let rows = sqlx::query("SELECT id, client, exchange, symbol, direction, price, target, created_ms FROM alerts WHERE fired_ms IS NULL")
             .fetch_all(store.pool())
             .await?;
