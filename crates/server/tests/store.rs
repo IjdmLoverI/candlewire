@@ -67,11 +67,11 @@ async fn batches_are_upserted_and_a_closed_candle_stays_closed() {
     let trades = generate_trades(1, "BTC/USD", T0, 30, 200);
     let mut e = Engine::new(BuilderConfig::default(), HashMap::new(), None);
     for ev in feed(ex, &trades[..10]) {
-        e.on_event(ev);
+        e.on_event_at(ev, T0 + 6_000);
     }
     store.write_batch(&e.take_batch()).await.unwrap();
     for ev in feed(ex, &trades[10..]) {
-        e.on_event(ev);
+        e.on_event_at(ev, T0 + 6_000);
     }
     e.tick(T0 + 60_000);
     store.write_batch(&e.take_batch()).await.unwrap();
