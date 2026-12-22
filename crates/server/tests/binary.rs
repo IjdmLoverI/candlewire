@@ -80,6 +80,9 @@ fn start(db: &TestDb, envs: &[(&str, &str)]) -> Child {
         .env("CANDLEWIRE_SOURCES", "replay")
         .env("CANDLEWIRE_SYMBOLS", "BTC/USD")
         .env("RUST_LOG", "warn")
+        // The test data is from 2023; the retention job would delete it at start.
+        .env("CANDLEWIRE_RETENTION_1S_DAYS", "100000")
+        .env("CANDLEWIRE_RETENTION_1M_DAYS", "100000")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     for (k, v) in envs {
