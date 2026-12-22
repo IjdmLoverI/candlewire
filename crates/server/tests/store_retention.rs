@@ -30,6 +30,10 @@ async fn retention_removes_old_seconds_and_keeps_minutes() {
     e.tick(T0 + 200_000);
     store.write_batch(&e.take_batch()).await.unwrap();
 
+    // An alert that fired two days ago, with its outbox line, must go too.
+    sqlx::query("INSERT INTO alerts (id, client, exchange, symbol, direction, price, target, created_ms, fired_ms) VALUES ('t_ret_alert', 't_ret_client', 't_retention', 'ETH/USD', 'above', 1, '{\"kind\":\"outbox\"}', $1, $1)").bind(T0).execute(store.pool()).await.unwrap();
+    sqlx::query("INSERT INTO outbox (client, alert_id, text, created_ms) VALUES ('t_ret_client', 't_ret_alert', 'x', $1)").bind(T0).execute(store.pool()).await.unwrap();
+
     // "Now" is a day and ten minutes after the data; the limit for seconds is one day, for minutes 90 days.
     let removed = store
         .retention(T0 + 86_400_000 + 600_000, 1, 90)
@@ -48,5 +52,13 @@ async fn retention_removes_old_seconds_and_keeps_minutes() {
             .unwrap()
             .len(),
         2
+    );
+    let left: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM alerts WHERE client = 't_ret_client') + (SELECT count(*) FROM outbox WHERE client = 't_ret_client')")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        left, 0,
+        "old fired alerts and their outbox lines are removed"
     );
 }

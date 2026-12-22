@@ -269,6 +269,18 @@ impl Store {
                 .await?;
             removed += r.rows_affected();
         }
+        // Alerts and their outbox are kept for a day after they fire (a week if they never fire).
+        sqlx::query("DELETE FROM outbox WHERE created_ms < $1")
+            .bind(now_ms.saturating_sub(day))
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "DELETE FROM alerts WHERE (fired_ms IS NOT NULL AND fired_ms < $1) OR created_ms < $2",
+        )
+        .bind(now_ms.saturating_sub(day))
+        .bind(now_ms.saturating_sub(7 * day))
+        .execute(&self.pool)
+        .await?;
         sqlx::query("DELETE FROM gaps WHERE to_ms < $1")
             .bind(now_ms.saturating_sub(days_1m.saturating_mul(day)))
             .execute(&self.pool)
