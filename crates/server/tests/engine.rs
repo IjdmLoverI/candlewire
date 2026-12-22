@@ -1091,6 +1091,7 @@ async fn row_by_row_waits_out_a_temporary_error_and_drops_only_what_is_refused_f
         Some(sink.clone() as Arc<dyn BatchSink>),
         quick_writer(),
     ));
+    tx.send(connected(base)).await.unwrap();
     for i in 0..3u32 {
         tx.send(event(trade(i + 1, base + 100 + i64::from(i) * 1_000, 1)))
             .await

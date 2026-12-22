@@ -41,6 +41,14 @@ fn private_and_special_addresses_are_not_public() {
         "64:ff9b::7f00:1",
         "2002:7f00:1::1",
         "2001:db8::1",
+        "fec0::1",
+        "100::1",
+        "2001::1",
+        "2001:10::1",
+        "2001:1ff:ffff::1",
+        "3fff::1",
+        "::1.2.3.4",
+        "::7f00:1",
     ] {
         assert!(!is_public_ip(ip(s)), "{s} must not be reachable");
     }
@@ -55,6 +63,8 @@ fn ordinary_public_addresses_are_allowed() {
         "172.32.0.1",
         "100.128.0.1",
         "2606:4700:4700::1111",
+        "2a00:1450:4001::1",
+        "2001:4860:4860::8888",
         "::ffff:8.8.8.8",
     ] {
         assert!(is_public_ip(ip(s)), "{s} is public");
@@ -112,4 +122,22 @@ async fn resolving_a_private_literal_is_refused_and_a_public_literal_passes() {
             ),
         }
     }
+}
+
+#[test]
+fn a_host_that_is_written_in_a_tricky_way_is_still_checked() {
+    for url in [
+        "http://localhost./hook",
+        "http://LOCALHOST/hook",
+        "http://[fec0::1]/hook",
+        "http://[::ffff:127.0.0.1]/hook",
+        "http://[100::1]/hook",
+        "http://2130706433/hook",
+        "http://0x7f.0.0.1/hook",
+        "http://127.1/hook",
+        "https://printer.local./hook",
+    ] {
+        assert!(check_webhook_shape(url).is_err(), "{url} must be refused");
+    }
+    assert!(check_webhook_shape("https://[2606:4700:4700::1111]/hook").is_ok());
 }

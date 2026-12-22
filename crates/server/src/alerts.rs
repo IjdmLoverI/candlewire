@@ -197,7 +197,7 @@ pub fn check_webhook_shape(text: &str) -> Result<Url, AlertError> {
         .ok_or_else(|| AlertError::BadUrl("no host".into()))?
     {
         Host::Domain(host) => {
-            let host = host.to_ascii_lowercase();
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
             if host == "localhost"
                 || host.ends_with(".localhost")
                 || host.ends_with(".internal")
