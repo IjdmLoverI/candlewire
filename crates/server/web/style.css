@@ -60,3 +60,4 @@ button.small { min-height: 32px; padding: 2px 10px; background: transparent; col
 .list .when { color: var(--muted); font-size: .8125rem; }
 .foot { padding: 12px 16px; display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; color: var(--muted); font-size: .875rem; border-top: 1px solid var(--line); }
 a { color: var(--accent); }
+[hidden] { display: none !important; }

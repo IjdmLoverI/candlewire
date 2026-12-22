@@ -29,6 +29,8 @@ The core takes time as an argument and never reads a clock. Live feed, replay an
 * Quiet candles are closed by this clock, only for a feed that is connected and has been for 3 s, and only when the event queue is empty. During an outage, and while the exchange repeats its last trades after a reconnect, nothing is closed by the wall clock, so those trades still reach the open candles.
 * If more than 5% of trades are late in a minute, a warning says the clock or the load is wrong.
 
+A Coinbase heartbeat carries the last trade id of a product. If it is higher than the last trade read, the difference is counted as missed trades (`missed_trades`) and written as a short gap row. Kraken has no such field.
+
 Exchanges repeat recent trades after a reconnect: Kraken is subscribed with `snapshot: true` (the last 50 trades), Coinbase sends the last match once. Coinbase therefore cannot refill an outage; a gap row says so.
 
 ## Gaps
@@ -38,6 +40,8 @@ A gap row is written when a connection drops, with the start at the last frame t
 ## Writing to PostgreSQL
 
 The engine never waits for the database. It hands a merged batch to a writer task through a channel of one. If a write fails or takes more than 10 s, the writer retries; meanwhile the engine keeps reading and merges new changes into one waiting batch (the newest version of each candle wins, at most 200,000 candles are kept). One transaction holds the candle upserts, the incomplete marks, the gaps, the builder states and the alive times.
+
+If the database refuses the data itself (a SQLSTATE of class 22 or 23: bad value, constraint), retrying cannot help. The writer then cuts the batch into single rows, writes each, drops the ones the database refuses, logs them, counts them (`rows_refused`) and goes on; the process exits with code 2 at the end to say so. If more than 200,000 candles are waiting, the oldest closed ones are dropped and a gap row marks the time, so it is not mistaken for a quiet market.
 
 ## Restart and crash
 
@@ -52,7 +56,10 @@ The engine never waits for the database. It hands a merged batch to a writer tas
 * Feed: a fake exchange on localhost that drops the connection, goes silent, sends garbage, and a cancel during backoff.
 * Engine: gap life cycle, hold of the wall clock, repeated trades after a reconnect, future-stamped trades, a host clock that runs ahead, a saved clock that is ahead, and `run_engine` against a database that stalls and fails (paused Tokio time).
 * PostgreSQL (CI): upsert rules, paging, gaps, retention, and a restart from the database (an in-process drop after a commit, not a SIGKILL).
-* Planned and not done yet: a SIGKILL test of the real binary, SIGTERM test of the real binary, the browser test.
+* The real binary (CI, PostgreSQL): SIGTERM gives exit code 0 and a final write of the open candles and states. SIGKILL in the middle of a recorded feed, then a restart that gets the last 50 trades again, gives exactly the candles of an uninterrupted run (none lost, none doubled).
+* API and WebSocket (CI, PostgreSQL): history paging and input checks, alerts per browser (limits, ownership, firing once, outbox), a browser that stops reading does not slow another one, SSRF address checks.
+* The page (CI, Playwright against `docker compose up`): layout at ten widths and two heights in English and Ukrainian, axe, live updates, the alert flow.
+* Not tested: a real `wss://` connection (tests never call an exchange; the TLS provider is chosen explicitly and was checked once by hand), Telegram and webhook delivery to a real server.
 
 ## Tables
 
@@ -66,5 +73,7 @@ exchange WebSocket -> adapter -> Trade -> engine (CandleBuilder per symbol) -> l
                                                                       -> merged batches -> writer task -> PostgreSQL
 replay source ------> same Trade stream
 ```
+
+The recorded-feed tests turn the retention job and the wall clock off, because their data is old.
 
 Each browser reads from one shared ring (4096 candles). A slow browser loses its oldest messages and is told so (`lagged`); a write that blocks for 5 s closes its connection. It never blocks the others and memory stays bounded.

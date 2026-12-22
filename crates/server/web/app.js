@@ -215,7 +215,7 @@
     symbols = await api("/api/symbols");
     $("replay-banner").hidden = !config.replay;
     for (const s of symbols) {
-      const o = new Option(`${s.symbol} · ${s.exchange}${s.source === "replay" ? " (replay)" : ""}`, `${s.exchange}|${s.symbol}`);
+      const o = new Option(s.source === "replay" ? `${s.symbol} · ${t("replay").toLowerCase()}` : `${s.symbol} · ${s.exchange}`, `${s.exchange}|${s.symbol}`);
       $("symbol").add(o);
     }
     setupTargets();
