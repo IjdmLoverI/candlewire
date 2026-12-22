@@ -1,0 +1,35 @@
+CREATE TABLE candles (
+    exchange    text    NOT NULL,
+    symbol      text    NOT NULL,
+    interval    text    NOT NULL,
+    open_ms     bigint  NOT NULL,
+    open        numeric NOT NULL,
+    high        numeric NOT NULL,
+    low         numeric NOT NULL,
+    close       numeric NOT NULL,
+    volume      numeric NOT NULL,
+    trades      integer NOT NULL,
+    first_ts_ms bigint  NOT NULL,
+    last_ts_ms  bigint  NOT NULL,
+    closed      boolean NOT NULL,
+    PRIMARY KEY (exchange, symbol, interval, open_ms)
+);
+
+CREATE TABLE gaps (
+    exchange text   NOT NULL,
+    symbol   text   NOT NULL,
+    from_ms  bigint NOT NULL,
+    to_ms    bigint NOT NULL,
+    reason   text   NOT NULL,
+    PRIMARY KEY (exchange, symbol, from_ms)
+);
+
+-- What a restart needs: open candles, recent trade ids and the builder clock, saved in the same
+-- transaction as the candles they belong to.
+CREATE TABLE builder_state (
+    exchange text   NOT NULL,
+    symbol   text   NOT NULL,
+    snapshot jsonb  NOT NULL,
+    saved_ms bigint NOT NULL,
+    PRIMARY KEY (exchange, symbol)
+);

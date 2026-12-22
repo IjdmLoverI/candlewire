@@ -1,0 +1,294 @@
+//! Keeps one exchange connection alive and turns its frames into [`FeedEvent`]s.
+//!
+//! * Reconnects with growing pauses and jitter.
+//! * Treats a stream with no frame at all for `silence` as dead and reconnects.
+//! * Counts frames it cannot read; many in a row also make it reconnect.
+//! * Reports every outage as a gap with honest start and end times. It never makes up trades.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use candlewire_core::Trade;
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout, Instant};
+use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::exchange::{Exchange, Message};
+use crate::now_ms;
+
+/// What a feed tells the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeedEvent {
+    Trade {
+        exchange: String,
+        trade: Trade,
+    },
+    Connected {
+        exchange: String,
+        at_ms: i64,
+    },
+    Disconnected {
+        exchange: String,
+        at_ms: i64,
+        reason: String,
+    },
+    /// No data from `from_ms` to `to_ms` for these symbols of this exchange.
+    Gap {
+        exchange: String,
+        symbols: Vec<String>,
+        from_ms: i64,
+        to_ms: i64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedConfig {
+    pub url: String,
+    pub symbols: Vec<String>,
+    /// No frame for this long means the stream is dead.
+    pub silence: Duration,
+    pub connect_timeout: Duration,
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+    /// A connection that lived this long resets the backoff.
+    pub stable_after: Duration,
+    /// This many unreadable frames in a row drop the connection.
+    pub max_bad_frames: u32,
+}
+
+impl FeedConfig {
+    pub fn new(url: impl Into<String>, symbols: Vec<String>) -> Self {
+        Self {
+            url: url.into(),
+            symbols,
+            silence: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(10),
+            backoff_min: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            stable_after: Duration::from_secs(30),
+            max_bad_frames: 50,
+        }
+    }
+}
+
+/// Pause before reconnect attempt number `attempt` (0 is the first). Doubles each time up to `max`,
+/// then keeps between half and all of it: `unit` in `[0, 1]` is the random part.
+pub fn backoff_delay(min: Duration, max: Duration, attempt: u32, unit: f64) -> Duration {
+    let grown = min
+        .saturating_mul(2u32.saturating_pow(attempt.min(20)))
+        .min(max);
+    let unit = unit.clamp(0.0, 1.0);
+    grown.mul_f64(0.5 + 0.5 * unit)
+}
+
+/// Small xorshift generator, enough for jitter. Seeded from the clock.
+struct Jitter(u64);
+
+impl Jitter {
+    fn new() -> Self {
+        Self((now_ms() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+enum End {
+    Cancelled,
+    Lost(String),
+}
+
+/// Runs until `cancel` fires. Sends events to `tx`; stops if the receiver is gone.
+pub async fn run_feed(
+    exchange: Arc<dyn Exchange>,
+    cfg: FeedConfig,
+    tx: mpsc::Sender<FeedEvent>,
+    cancel: CancellationToken,
+) {
+    let name = exchange.name().to_owned();
+    let mut jitter = Jitter::new();
+    let mut attempt: u32 = 0;
+    // Start of the current outage; `None` while connected or before the first connection.
+    let mut lost_at: Option<i64> = None;
+    let mut ever_connected = false;
+
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let started = Instant::now();
+        let connect = timeout(
+            cfg.connect_timeout,
+            tokio_tungstenite::connect_async(cfg.url.as_str()),
+        );
+        let socket = tokio::select! {
+            () = cancel.cancelled() => return,
+            r = connect => r,
+        };
+        let end = match socket {
+            Ok(Ok((mut socket, _))) => {
+                let mut subscribed = true;
+                for frame in exchange.subscribe_messages(&cfg.symbols) {
+                    if socket.send(Ws::text(frame)).await.is_err() {
+                        subscribed = false;
+                        break;
+                    }
+                }
+                if subscribed {
+                    let connected_ms = now_ms();
+                    info!(exchange = %name, url = %cfg.url, "connected");
+                    if let Some(from) = lost_at.take() {
+                        let gap = FeedEvent::Gap {
+                            exchange: name.clone(),
+                            symbols: cfg.symbols.clone(),
+                            from_ms: from,
+                            to_ms: connected_ms,
+                            reason: "disconnected".into(),
+                        };
+                        if tx.send(gap).await.is_err() {
+                            return;
+                        }
+                    }
+                    ever_connected = true;
+                    if tx
+                        .send(FeedEvent::Connected {
+                            exchange: name.clone(),
+                            at_ms: connected_ms,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let end = read_loop(
+                        &*exchange,
+                        &cfg,
+                        &mut socket,
+                        &tx,
+                        &cancel,
+                        &name,
+                        &mut lost_at,
+                    )
+                    .await;
+                    if started.elapsed() >= cfg.stable_after {
+                        attempt = 0;
+                    }
+                    end
+                } else {
+                    End::Lost("subscribe failed".into())
+                }
+            }
+            Ok(Err(e)) => End::Lost(format!("connect failed: {e}")),
+            Err(_) => End::Lost("connect timed out".into()),
+        };
+
+        match end {
+            End::Cancelled => return,
+            End::Lost(reason) => {
+                let at = lost_at.unwrap_or_else(now_ms);
+                if ever_connected {
+                    lost_at.get_or_insert(at);
+                }
+                warn!(exchange = %name, %reason, attempt, "connection lost");
+                if tx
+                    .send(FeedEvent::Disconnected {
+                        exchange: name.clone(),
+                        at_ms: at,
+                        reason,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let pause = backoff_delay(cfg.backoff_min, cfg.backoff_max, attempt, jitter.unit());
+                attempt = attempt.saturating_add(1);
+                debug!(exchange = %name, ?pause, "waiting before reconnect");
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = sleep(pause) => {}
+                }
+            }
+        }
+    }
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn read_loop(
+    exchange: &dyn Exchange,
+    cfg: &FeedConfig,
+    socket: &mut Socket,
+    tx: &mpsc::Sender<FeedEvent>,
+    cancel: &CancellationToken,
+    name: &str,
+    lost_at: &mut Option<i64>,
+) -> End {
+    let mut bad_in_a_row: u32 = 0;
+    let mut last_frame_ms = now_ms();
+    loop {
+        let next = tokio::select! {
+            () = cancel.cancelled() => return End::Cancelled,
+            r = timeout(cfg.silence, socket.next()) => r,
+        };
+        let frame = match next {
+            Err(_) => {
+                *lost_at = Some(last_frame_ms);
+                return End::Lost(format!("silent for {:?}", cfg.silence));
+            }
+            Ok(None) => {
+                *lost_at = Some(last_frame_ms);
+                return End::Lost("closed by peer".into());
+            }
+            Ok(Some(Err(e))) => {
+                *lost_at = Some(last_frame_ms);
+                return End::Lost(format!("read error: {e}"));
+            }
+            Ok(Some(Ok(frame))) => frame,
+        };
+        last_frame_ms = now_ms();
+        match frame {
+            Ws::Text(text) => match exchange.parse(text.as_str()) {
+                Ok(Message::Trades(trades)) => {
+                    bad_in_a_row = 0;
+                    for trade in trades {
+                        if tx
+                            .send(FeedEvent::Trade {
+                                exchange: name.to_owned(),
+                                trade,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return End::Cancelled;
+                        }
+                    }
+                }
+                Ok(Message::Alive) => bad_in_a_row = 0,
+                Err(e) => {
+                    bad_in_a_row += 1;
+                    crate::metrics::get().parse_errors.inc();
+                    debug!(exchange = %name, error = %e, "unreadable frame");
+                    if bad_in_a_row >= cfg.max_bad_frames {
+                        *lost_at = Some(last_frame_ms);
+                        return End::Lost(format!("{bad_in_a_row} unreadable frames in a row"));
+                    }
+                }
+            },
+            Ws::Close(_) => {
+                *lost_at = Some(last_frame_ms);
+                return End::Lost("closed by peer".into());
+            }
+            _ => {}
+        }
+    }
+}

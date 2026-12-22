@@ -1,0 +1,262 @@
+//! PostgreSQL storage: batch writes, restore, history and retention.
+
+use std::collections::HashMap;
+
+use candlewire_core::{Candle, Interval, Snapshot};
+use rust_decimal::Decimal;
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::Row;
+
+use crate::engine::{Batch, GapRow};
+use crate::metrics;
+use crate::now_ms;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("bad data in the database: {0}")]
+    Data(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    pub async fn connect(url: &str) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(url)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        sqlx::migrate!("../../migrations").run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Writes candles, gaps and builder states in one transaction.
+    pub async fn write_batch(&self, batch: &Batch) -> Result<(), StoreError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        if !batch.candles.is_empty() {
+            let n = batch.candles.len();
+            let mut exchange = Vec::with_capacity(n);
+            let mut symbol = Vec::with_capacity(n);
+            let mut interval = Vec::with_capacity(n);
+            let mut open_ms = Vec::with_capacity(n);
+            let mut open: Vec<Decimal> = Vec::with_capacity(n);
+            let mut high: Vec<Decimal> = Vec::with_capacity(n);
+            let mut low: Vec<Decimal> = Vec::with_capacity(n);
+            let mut close: Vec<Decimal> = Vec::with_capacity(n);
+            let mut volume: Vec<Decimal> = Vec::with_capacity(n);
+            let mut trades = Vec::with_capacity(n);
+            let mut first_ts = Vec::with_capacity(n);
+            let mut last_ts = Vec::with_capacity(n);
+            let mut closed = Vec::with_capacity(n);
+            for c in &batch.candles {
+                exchange.push(c.exchange.clone());
+                symbol.push(c.candle.symbol.clone());
+                interval.push(c.candle.interval.as_str().to_owned());
+                open_ms.push(c.candle.open_ms);
+                open.push(c.candle.open);
+                high.push(c.candle.high);
+                low.push(c.candle.low);
+                close.push(c.candle.close);
+                volume.push(c.candle.volume);
+                trades.push(i32::try_from(c.candle.trades).unwrap_or(i32::MAX));
+                first_ts.push(c.candle.first_ts_ms);
+                last_ts.push(c.candle.last_ts_ms);
+                closed.push(c.closed);
+            }
+            sqlx::query(
+                "INSERT INTO candles (exchange, symbol, interval, open_ms, open, high, low, close, volume, trades, first_ts_ms, last_ts_ms, closed)
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::bigint[], $5::numeric[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[], $10::int[], $11::bigint[], $12::bigint[], $13::bool[])
+                 ON CONFLICT (exchange, symbol, interval, open_ms) DO UPDATE SET
+                    open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close,
+                    volume = EXCLUDED.volume, trades = EXCLUDED.trades, first_ts_ms = EXCLUDED.first_ts_ms,
+                    last_ts_ms = EXCLUDED.last_ts_ms, closed = candles.closed OR EXCLUDED.closed",
+            )
+            .bind(exchange)
+            .bind(symbol)
+            .bind(interval)
+            .bind(open_ms)
+            .bind(open)
+            .bind(high)
+            .bind(low)
+            .bind(close)
+            .bind(volume)
+            .bind(trades)
+            .bind(first_ts)
+            .bind(last_ts)
+            .bind(closed)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for g in &batch.gaps {
+            sqlx::query(
+                "INSERT INTO gaps (exchange, symbol, from_ms, to_ms, reason) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (exchange, symbol, from_ms) DO UPDATE SET to_ms = EXCLUDED.to_ms, reason = EXCLUDED.reason",
+            )
+            .bind(&g.exchange)
+            .bind(&g.symbol)
+            .bind(g.from_ms)
+            .bind(g.to_ms)
+            .bind(&g.reason)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let saved = now_ms();
+        for (exchange, symbol, snapshot) in &batch.states {
+            let json =
+                serde_json::to_value(snapshot).map_err(|e| StoreError::Data(e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO builder_state (exchange, symbol, snapshot, saved_ms) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (exchange, symbol) DO UPDATE SET snapshot = EXCLUDED.snapshot, saved_ms = EXCLUDED.saved_ms",
+            )
+            .bind(exchange)
+            .bind(symbol)
+            .bind(json)
+            .bind(saved)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        metrics::get()
+            .candles_written
+            .add(batch.candles.len() as u64);
+        Ok(())
+    }
+
+    /// Saved builder states, keyed by (exchange, symbol).
+    pub async fn load_snapshots(&self) -> Result<HashMap<(String, String), Snapshot>, StoreError> {
+        let rows = sqlx::query("SELECT exchange, symbol, snapshot FROM builder_state")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let exchange: String = row.try_get("exchange")?;
+            let symbol: String = row.try_get("symbol")?;
+            let json: serde_json::Value = row.try_get("snapshot")?;
+            let snapshot: Snapshot =
+                serde_json::from_value(json).map_err(|e| StoreError::Data(e.to_string()))?;
+            out.insert((exchange, symbol), snapshot);
+        }
+        Ok(out)
+    }
+
+    /// Candles newest first, older than `before_ms` when given.
+    pub async fn candles(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        interval: Interval,
+        before_ms: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<(Candle, bool)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT open_ms, open, high, low, close, volume, trades, first_ts_ms, last_ts_ms, closed FROM candles
+             WHERE exchange = $1 AND symbol = $2 AND interval = $3 AND open_ms < $4
+             ORDER BY open_ms DESC LIMIT $5",
+        )
+        .bind(exchange)
+        .bind(symbol)
+        .bind(interval.as_str())
+        .bind(before_ms.unwrap_or(i64::MAX))
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| row_to_candle(r, symbol, interval))
+            .collect()
+    }
+
+    pub async fn gaps(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> Result<Vec<GapRow>, StoreError> {
+        let rows = sqlx::query("SELECT from_ms, to_ms, reason FROM gaps WHERE exchange = $1 AND symbol = $2 AND to_ms >= $3 ORDER BY from_ms")
+            .bind(exchange)
+            .bind(symbol)
+            .bind(since_ms)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(GapRow {
+                    exchange: exchange.to_owned(),
+                    symbol: symbol.to_owned(),
+                    from_ms: r.try_get("from_ms")?,
+                    to_ms: r.try_get("to_ms")?,
+                    reason: r.try_get("reason")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Deletes old rows. Returns how many candles went.
+    pub async fn retention(
+        &self,
+        now_ms: i64,
+        days_1s: i64,
+        days_1m: i64,
+    ) -> Result<u64, StoreError> {
+        let day = 86_400_000i64;
+        let mut removed = 0;
+        for (interval, days) in [("1s", days_1s), ("1m", days_1m)] {
+            let r = sqlx::query("DELETE FROM candles WHERE interval = $1 AND open_ms < $2")
+                .bind(interval)
+                .bind(now_ms.saturating_sub(days.saturating_mul(day)))
+                .execute(&self.pool)
+                .await?;
+            removed += r.rows_affected();
+        }
+        sqlx::query("DELETE FROM gaps WHERE to_ms < $1")
+            .bind(now_ms.saturating_sub(days_1m.saturating_mul(day)))
+            .execute(&self.pool)
+            .await?;
+        Ok(removed)
+    }
+}
+
+fn row_to_candle(
+    r: &PgRow,
+    symbol: &str,
+    interval: Interval,
+) -> Result<(Candle, bool), StoreError> {
+    let trades: i32 = r.try_get("trades")?;
+    Ok((
+        Candle {
+            symbol: symbol.to_owned(),
+            interval,
+            open_ms: r.try_get("open_ms")?,
+            open: r.try_get("open")?,
+            high: r.try_get("high")?,
+            low: r.try_get("low")?,
+            close: r.try_get("close")?,
+            volume: r.try_get("volume")?,
+            trades: u32::try_from(trades).unwrap_or(0),
+            first_ts_ms: r.try_get("first_ts_ms")?,
+            last_ts_ms: r.try_get("last_ts_ms")?,
+        },
+        r.try_get("closed")?,
+    ))
+}
