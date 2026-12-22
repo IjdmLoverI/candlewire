@@ -57,7 +57,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Start exactly as the README says (replay data, no internet needed)
+      - name: Start as the README says (replay data, no internet needed); only the alert limit is raised, the browser tests make many alerts from one address
+        env:
+          CANDLEWIRE_ALERTS_PER_MIN: "1000"
         run: docker compose up -d --build --wait --wait-timeout 300
       - name: Smoke test over HTTP
         run: |

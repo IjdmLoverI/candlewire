@@ -144,7 +144,7 @@ test("the TradingView logo is shown inside the chart, with a link", async ({ pag
   await expect(logo).toBeVisible();
   const [chart, box] = [await page.locator("#chart").boundingBox(), await logo.boundingBox()];
   expect(box && chart && box.x >= chart.x && box.y >= chart.y && box.x + box.width <= chart.x + chart.width + 1 && box.y + box.height <= chart.y + chart.height + 1).toBeTruthy();
-  await expect(page.getByRole("link", { name: "TradingView" })).toHaveAttribute("href", "https://www.tradingview.com/");
+  await expect(page.getByRole("link", { name: "TradingView", exact: true })).toHaveAttribute("href", "https://www.tradingview.com/");
 });
 
 test("the badge does not say Live when the exchange feed is down, in trouble or quiet", async ({ page }) => {

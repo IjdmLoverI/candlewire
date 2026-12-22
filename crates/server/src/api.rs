@@ -74,6 +74,8 @@ pub struct AppState {
     pub trusted_proxies: Arc<Vec<IpAddr>>,
     /// How many live sockets one address may hold.
     pub ws_per_ip: usize,
+    /// New alerts one address may create in a minute.
+    pub alerts_per_min: usize,
     pub ws_ips: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
@@ -401,7 +403,10 @@ async fn create_alert(
 ) -> Result<(StatusCode, Json<Alert>), ApiError> {
     let client = client_id(&headers)?;
     let ip = client_ip(&headers, addr.ip(), &st.trusted_proxies).to_string();
-    if !st.limiter.allow(&ip, 10, Duration::from_secs(60)) {
+    if !st
+        .limiter
+        .allow(&ip, st.alerts_per_min, Duration::from_secs(60))
+    {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too many requests, wait a minute".into(),

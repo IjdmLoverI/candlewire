@@ -27,6 +27,7 @@ Measured in CI (GitHub-hosted runner, 22 December 2026): image 97.7 MB, the app 
 | `CANDLEWIRE_SILENCE_SECS` | 30 | A feed with no frame for this long is reconnected |
 | `CANDLEWIRE_REPLAY_RATE` | 20 | Replay trades per second, for each symbol |
 | `CANDLEWIRE_TRUSTED_PROXY` | none | Addresses of your reverse proxies, comma separated. Only from these is `X-Forwarded-For` believed (the last address that is not a proxy). Without it the direct peer address is used for the limits |
+| `CANDLEWIRE_ALERTS_PER_MIN` | 10 | New alerts one address may create in a minute |
 | `CANDLEWIRE_WS_PER_IP` | 20 | Live sockets one address may hold (the total is 200) |
 | `CANDLEWIRE_ALLOW_WEBHOOKS` | off | Lets visitors send alerts to a webhook. Off for a public demo |
 | `CANDLEWIRE_TELEGRAM_TOKEN` | unset | A bot token turns Telegram alerts on. Without it alerts go to the outbox only |

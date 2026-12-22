@@ -25,6 +25,8 @@ pub struct Config {
     pub trusted_proxies: Vec<std::net::IpAddr>,
     /// Live sockets one address may hold.
     pub ws_per_ip: usize,
+    /// New alerts one address may create in a minute.
+    pub alerts_per_min: usize,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -74,6 +76,7 @@ impl Config {
                 .filter_map(|p| p.parse().ok())
                 .collect(),
             ws_per_ip: number("CANDLEWIRE_WS_PER_IP", 20),
+            alerts_per_min: number("CANDLEWIRE_ALERTS_PER_MIN", 10),
         }
     }
 }

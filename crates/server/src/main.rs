@@ -160,6 +160,7 @@ async fn run() -> anyhow::Result<bool> {
         limiter: Arc::new(IpLimiter::default()),
         trusted_proxies: Arc::new(cfg.trusted_proxies.clone()),
         ws_per_ip: cfg.ws_per_ip,
+        alerts_per_min: cfg.alerts_per_min,
         ws_ips: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.listen)

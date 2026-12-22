@@ -62,6 +62,7 @@ async fn app_with(exchange: &str, ws_per_ip: usize) -> App {
         limiter: Arc::new(IpLimiter::default()),
         trusted_proxies: Arc::new(Vec::new()),
         ws_per_ip,
+        alerts_per_min: 10,
         ws_ips: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
