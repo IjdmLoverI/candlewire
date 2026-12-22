@@ -57,13 +57,12 @@ No test calls a real exchange.
 
 ## Measured
 
-On a GitHub-hosted runner (4 vCPU, 16 GB RAM), 22 December 2026, release build, real PostgreSQL, one symbol
-(`cargo test --release -p candlewire-server --test measure -- --ignored --nocapture`, CI run 51071682363):
+On a GitHub-hosted runner (4 vCPU, 16 GB RAM), 22 December 2026, release build, real PostgreSQL, one symbol. Command: `cargo test --release -p candlewire-server --test measure -- --ignored --nocapture`. Numbers from CI run 51079664126; the same test in two earlier runs gave 447,000 and 569,000 trades per second, so read the first one as "a few hundred thousand".
 
-- **Throughput:** 300,000 recorded trades went through the candle engine in 0.5 s, about 570,000 trades per second. Database writes are batched behind it. This is the engine, not the network.
-- **Delay from trade to browser:** median 0 ms, 95th percentile 1 ms, 99th percentile 1 ms, longest 2,101 ms once (200 trades per second, 4,019 updates over 20 s, same machine, so no network).
-- **Memory:** the process peaked at 90 MiB during the throughput run and held 13 MiB with one browser connected.
-- **Image:** 97.7 MB. The app container used 3 MiB of memory idle in `docker stats` after start (CI run 51072938610).
+- **Throughput:** 300,000 recorded trades went through the candle engine in 0.8 s, about 361,000 trades per second. Database writes are batched behind it. This is the engine, not the network.
+- **Delay from trade to browser:** median 0 ms, 95th percentile 1 ms, 99th percentile 41 ms, longest 41 ms (200 trades per second, 4,001 updates over 20 s, same machine, so no network).
+- **Memory:** the process peaked at 90 MiB during the throughput run and held 12 MiB with one browser connected.
+- **Image:** 97.7 MB. The app container used 3.6 MiB of memory right after start in `docker stats`.
 
 These are small numbers on purpose: the project is small. They are not a claim about busy exchanges.
 
