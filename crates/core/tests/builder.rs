@@ -91,8 +91,13 @@ fn a_late_trade_is_accepted_inside_the_allowance_and_rejected_after_it() {
     let first = find(&closed, Interval::Second, T0);
     assert_eq!(first.low, dec!(9));
     assert_eq!(first.trades, 2);
+    // Too late for its second, but the minute is still open: it goes there and the second is reported short.
     let too_late = b.on_trade(&trade("5", T0 + 800, dec!(8), dec!(1)));
-    assert_eq!(too_late.rejected, Some(Rejected::Late));
+    assert_eq!(too_late.rejected, None);
+    assert_eq!(too_late.lost, vec![(Interval::Second, T0)]);
+    // Too late for both candles: rejected.
+    let way_late = b.on_trade(&trade("6", T0 - 30_000, dec!(8), dec!(1)));
+    assert_eq!(way_late.rejected, Some(Rejected::Late));
 }
 
 #[test]
@@ -234,10 +239,13 @@ fn a_trade_for_a_candle_closed_before_the_restart_is_still_late() {
     let mut second = CandleBuilder::restore("BTC/USD", cfg, first.snapshot());
     assert_eq!(
         second
-            .on_trade(&trade("3", T0 + 200, dec!(9), dec!(1)))
+            .on_trade(&trade("3", T0 - 30_000, dec!(9), dec!(1)))
             .rejected,
         Some(Rejected::Late)
     );
+    // Its second is closed, so a trade for it reaches only the minute that is still open.
+    let out = second.on_trade(&trade("4", T0 + 200, dec!(9), dec!(1)));
+    assert_eq!(out.lost, vec![(Interval::Second, T0)]);
 }
 
 fn arb_trades() -> impl Strategy<Value = Vec<Trade>> {
