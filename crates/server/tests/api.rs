@@ -717,3 +717,26 @@ fn x_forwarded_for_counts_only_from_a_trusted_proxy_and_the_last_hop_wins() {
         ip("203.0.113.9")
     );
 }
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn alerts_older_than_a_week_do_not_count_against_the_limit_any_more() {
+    let a = app("replay").await;
+    let me = client_id(7);
+    let post = |price: u32| {
+        let req = a
+            .http
+            .post(format!("{}/api/alerts", a.base))
+            .header("x-client-id", &me)
+            .json(&json!({"exchange": "replay", "symbol": "BTC/USD", "direction": "below", "price": price.to_string()}));
+        async move { req.send().await.unwrap().status() }
+    };
+    for i in 1..=5 {
+        assert_eq!(post(i).await, 201);
+    }
+    assert_eq!(post(6).await, 429, "the sixth is refused");
+    // A week and a day later the memory list forgets them, as the table does, so the visitor can add again.
+    a.alerts
+        .expire(candlewire_server::now_ms() + 8 * 86_400_000);
+    assert_eq!(post(6).await, 201);
+}

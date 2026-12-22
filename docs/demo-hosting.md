@@ -13,7 +13,7 @@ Put it behind HTTPS (Caddy, Cloudflare, a platform proxy) for a public address. 
 
 ## Size
 
-Measured in CI (GitHub-hosted runner, 22 December 2026): image 97.7 MB, the app container 3.6 MiB idle after start, up to about 90 MiB while it processes hundreds of thousands of trades in a burst, 12 MiB with one browser connected. PostgreSQL used about 30 MiB. Compose limits the app to 512 MB. The build itself needs about 2 GB of memory and a few minutes.
+Measured in CI (GitHub-hosted runner, 22 December 2026): image 98.1 MB, the app container 3.1 MiB idle after start, up to about 94 MiB while it processes hundreds of thousands of trades in a burst, 13 MiB with one browser connected. PostgreSQL used about 30 MiB. Compose limits the app to 512 MB. The build itself needs about 2 GB of memory and a few minutes.
 
 ## Settings (environment variables)
 
