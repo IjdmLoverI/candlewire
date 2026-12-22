@@ -185,6 +185,7 @@
     Array.from($("a-target").options).forEach((o) => { o.textContent = o.value === "outbox" ? t("outbox") : t(targets[o.value]); });
     if (chart) chart.applyOptions({ localization: { locale: lang === "uk" ? "uk-UA" : "en-GB" } });
     renderTargetExtra();
+    if (msgNow) setMsg(msgNow.key, msgNow.params);
     renderState();
     renderGaps();
     renderAlerts();
@@ -443,6 +444,13 @@
   }
 
   // ---------------------------------------------------------------- alerts
+  // The message under the form is kept as a text key and its values, so a language switch can translate it.
+  let msgNow = null;
+  function setMsg(key, params) {
+    msgNow = key ? { key, params } : null;
+    const p = params && params.direction ? { ...params, dir: dirWord(params.direction) } : params;
+    $("a-msg").textContent = msgNow ? t(key, p) : "";
+  }
   function renderTargetExtra() {
     const kind = $("a-target").value;
     $("a-extra-wrap").hidden = kind === "outbox";
@@ -516,11 +524,11 @@
       await api("/api/alerts/" + id, { method: "DELETE" });
     } catch (e) {
       if (e.status !== 404) {
-        $("a-msg").textContent = t("removeFailed", { m: e.message });
+        setMsg("removeFailed", { m: e.message });
         return;
       }
     }
-    $("a-msg").textContent = t("removed");
+    setMsg("removed");
     await loadAlerts();
   }
 
@@ -567,7 +575,7 @@
     e.preventDefault();
     const parsed = parsePrice($("a-price").value);
     if (!parsed.ok) {
-      $("a-msg").textContent = t(parsed.reason);
+      setMsg(parsed.reason);
       $("a-price").focus();
       return;
     }
@@ -575,11 +583,11 @@
     const target = kind === "webhook" ? { kind, url: $("a-extra").value.trim() } : kind === "telegram" ? { kind, chat_id: $("a-extra").value.trim() } : { kind: "outbox" };
     try {
       const made = await api("/api/alerts", { method: "POST", body: JSON.stringify({ exchange: current.exchange, symbol: current.symbol, direction: $("a-direction").value, price: parsed.value, target }) });
-      $("a-msg").textContent = t("created", { symbol: made.symbol, dir: dirWord(made.direction), price: made.price });
+      setMsg("created", { symbol: made.symbol, direction: made.direction, price: made.price });
       $("a-price").value = "";
       loadAlerts();
     } catch (err) {
-      $("a-msg").textContent = t("error", { m: err.message });
+      setMsg("error", { m: err.message });
     }
   });
   $("a-target").addEventListener("change", renderTargetExtra);
