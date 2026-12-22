@@ -42,6 +42,9 @@ pub struct Outcome {
     /// Candles that became final because time moved on. For storage.
     pub closed: Vec<Candle>,
     pub rejected: Option<Rejected>,
+    /// Candles (interval, start) that a trade belonged to but could not be added to because they were
+    /// already closed. Their stored rows are incomplete. Also set when the whole trade is `Late`.
+    pub lost: Vec<(Interval, i64)>,
 }
 
 /// Everything a restart needs for one symbol: the open candles, the recent trade ids
@@ -67,6 +70,8 @@ struct Open {
 /// * A candle belongs to the interval that holds the trade's exchange timestamp.
 /// * Open is the earliest trade of the candle and close the latest, by (timestamp, arrival order).
 ///   Trades may arrive out of order inside the allowance and the result is the same.
+/// * Lateness is judged per candle length. A trade too late for its 1-second candle still goes into its
+///   1-minute candle if that is open; the missing second is reported in `Outcome::lost`.
 /// * The clock is the newest trade time seen, or the time given to [`CandleBuilder::close_due`], whichever is later.
 ///   A candle closes when `end + lateness <= clock`. A trade for a closed candle is rejected as `Late`.
 /// * A repeated trade id is rejected as `Duplicate` (the last `dedupe_window` ids are kept).
@@ -124,6 +129,14 @@ impl CandleBuilder {
         builder
     }
 
+    /// Never let the clock be ahead of `max_ms`. Used after a restore, so a saved clock that was too
+    /// far ahead cannot make every new trade late.
+    pub fn clamp_clock(&mut self, max_ms: i64) {
+        if self.clock_ms != i64::MIN {
+            self.clock_ms = self.clock_ms.min(max_ms);
+        }
+    }
+
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
@@ -151,25 +164,33 @@ impl CandleBuilder {
             out.rejected = Some(Rejected::Duplicate);
             return out;
         }
-        // Check every interval first, so a trade is used everywhere or nowhere.
+        // Lateness is judged for each candle length on its own: a trade that is too late for its
+        // 1-second candle can still belong in the 1-minute candle that is still open.
+        let mut usable: Vec<Interval> = Vec::new();
         for interval in Interval::ALL {
             let start = interval.bucket_start(trade.ts_ms);
             if start + interval.millis() + self.cfg.lateness_ms <= self.clock_ms {
-                out.rejected = Some(Rejected::Late);
-                return out;
+                out.lost.push((interval, start));
+                continue;
             }
             if let Some(open) = self.open.get(&(interval, start)) {
                 if open.candle.volume.checked_add(trade.qty).is_none() {
                     out.rejected = Some(Rejected::Invalid);
+                    out.lost.clear();
                     return out;
                 }
             }
+            usable.push(interval);
+        }
+        if usable.is_empty() {
+            out.rejected = Some(Rejected::Late);
+            return out;
         }
 
         self.remember(&trade.id);
         self.seq += 1;
         let seq = self.seq;
-        for interval in Interval::ALL {
+        for interval in usable {
             let start = interval.bucket_start(trade.ts_ms);
             let symbol = &self.symbol;
             let entry = self.open.entry((interval, start)).or_insert_with(|| Open {

@@ -308,3 +308,50 @@ proptest! {
         prop_assert_eq!(restarted, straight);
     }
 }
+
+#[test]
+fn a_trade_too_late_for_its_second_still_goes_into_the_open_minute() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    // 5 s later the first second is closed (end + 2 s allowance passed), the minute is still open.
+    b.on_trade(&trade("2", T0 + 5_000, dec!(11), dec!(1)));
+    let out = b.on_trade(&trade("3", T0 + 300, dec!(9), dec!(2))); // a repeat after a reconnect, now late for its second
+    assert_eq!(out.rejected, None);
+    assert_eq!(out.lost, vec![(Interval::Second, T0)]);
+    assert_eq!(out.updated.len(), 1);
+    let m = &out.updated[0];
+    assert_eq!(
+        (m.interval, m.trades, m.volume, m.low),
+        (Interval::Minute, 3, dec!(4), dec!(9))
+    );
+}
+
+#[test]
+fn a_trade_late_for_every_candle_reports_what_it_could_not_fill() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    b.on_trade(&trade("2", T0 + 200_000, dec!(11), dec!(1))); // closes the first minute and second
+    let out = b.on_trade(&trade("3", T0 + 300, dec!(9), dec!(2)));
+    assert_eq!(out.rejected, Some(Rejected::Late));
+    assert_eq!(out.lost.len(), 2);
+}
+
+#[test]
+fn a_restored_clock_can_be_pulled_back() {
+    let mut first = builder();
+    first.on_trade(&trade("1", T0 + 3_600_000, dec!(10), dec!(1))); // a trade an hour "in the future"
+    let mut second = CandleBuilder::restore("BTC/USD", BuilderConfig::default(), first.snapshot());
+    assert_eq!(
+        second
+            .on_trade(&trade("2", T0 + 100, dec!(9), dec!(1)))
+            .rejected,
+        Some(Rejected::Late)
+    );
+    second.clamp_clock(T0 + 1_000);
+    assert_eq!(
+        second
+            .on_trade(&trade("3", T0 + 200, dec!(9), dec!(1)))
+            .rejected,
+        None
+    );
+}

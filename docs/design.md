@@ -8,48 +8,63 @@ It reads prices only. It never trades and holds no keys.
 | Crate | Does | I/O |
 | --- | --- | --- |
 | `candlewire-core` | `Trade`, `Candle`, `Interval`, `CandleBuilder`. Decimal numbers (`rust_decimal`), no floats. | none |
-| `candlewire-server` | Exchange adapters (Kraken, Coinbase) behind one trait, replay source, storage (sqlx), Axum API and WebSocket, alerts, static web page. | network, database |
+| `candlewire-server` | Exchange adapters (Kraken, Coinbase) behind one trait, replay source, engine, storage (sqlx), Axum API and WebSocket, alerts, the static web page. | network, database |
 
 The core takes time as an argument and never reads a clock. Live feed, replay and tests all drive it the same way.
 
-## Candle rules
+## Candle rules (core)
 
 1. A trade belongs to the candle that holds its exchange timestamp. Candles are 1 s and 1 min, aligned to the Unix epoch.
 2. Open is the earliest trade of the candle, close the latest, by (timestamp, arrival order). Trades may arrive in any order inside the allowance.
-3. The clock is the newest trade time seen, or the time passed to `close_due`, whichever is later. A candle closes when `end + lateness <= clock` (default lateness 2 s).
-4. A trade for a closed candle is rejected as `Late`. A repeated trade id is `Duplicate` (last 10,000 ids kept). Every rejection is counted in a metric.
-5. A quiet interval makes no candle. Gaps stay gaps. Disconnect periods are stored as gap rows so the API can say "no data here".
-6. Restart and crash. For each symbol the writer saves a snapshot (open candles, the last 10,000 trade ids, the builder clock) in the same database transaction as the candle batch. So the database is always consistent with itself. After a restore the same rules apply as if the process never stopped: a repeat is a duplicate, an older trade inside the allowance is merged, a trade for an already closed candle is late. Trades are compared by the exchange trade id, not by time, so many trades on one millisecond are safe.
-   - Clean stop: the engine drains its queue, closes nothing early, and writes a final batch with the open candles. Nothing is lost.
-   - Crash (kill -9, power loss): the database holds everything up to the last committed batch (a batch is written every second or every 500 trades). Open candles are stored with `closed = false`. Trades received after the last commit are lost, at most about one second, unless the exchange sends them again: Kraken is subscribed with `snapshot: true`, which repeats the last 50 trades, and Coinbase sends the last match on subscribe. Those repeats are matched by trade id against the saved ids, so they fill the hole without doubling. If the stop was longer than the allowance, a gap row records the time between the last saved trade and the restart.
-   - This is tested by killing the real binary (SIGKILL) in replay mode and comparing its candles with an uninterrupted run (stage 3, runs in CI with PostgreSQL).
+3. The builder clock is the newest trade time seen, or a time passed to `close_due`. A candle closes when `end + lateness <= clock` (default lateness 2 s).
+4. Lateness is judged per candle length. A trade too late for its 1-second candle still goes into its 1-minute candle if that one is open. What could not be filled is reported (`Outcome::lost`) and the stored candle is marked `incomplete`.
+5. A trade for a closed candle is `Late`, a repeated trade id is a `Duplicate` (last 10,000 ids kept), a bad value is `Invalid`. Every rejection is counted in a metric.
+6. A quiet interval makes no candle. Gaps stay gaps.
+7. A snapshot holds the open candles, the recent trade ids and the clock. After a restore the same rules apply as if the process never stopped. Trades are matched by exchange trade id, not by time, so many trades on one millisecond are safe.
 
-Tested with unit tests and property tests: values are consistent, arrival order inside the allowance does not matter, a restart at any point (with repeated ids, equal timestamps and out-of-order arrival) gives the same candles as an uninterrupted run.
+## The clock (engine)
 
-## Tables (PostgreSQL)
+* The exchange clock is estimated as host clock minus the smallest recent (arrival time minus trade time). A host clock that is a few seconds off does not close candles early.
+* A trade stamped more than 10 s ahead of that estimate is refused and counted (`rejected_future`). A saved clock that is ahead of the estimate is pulled back after a restore.
+* Quiet candles are closed by this clock, only for a feed that is connected and has been for 3 s, and only when the event queue is empty. During an outage, and while the exchange repeats its last trades after a reconnect, nothing is closed by the wall clock, so those trades still reach the open candles.
+* If more than 5% of trades are late in a minute, a warning says the clock or the load is wrong.
 
-```
-builder_state(exchange text, symbol text, snapshot jsonb, saved_ms bigint,
-              primary key (exchange, symbol))
-candles(exchange text, symbol text, interval text, open_ms bigint,
-        open numeric, high numeric, low numeric, close numeric, volume numeric,
-        trades int, first_ts_ms bigint, last_ts_ms bigint, closed bool,
-        primary key (exchange, symbol, interval, open_ms))
-gaps(exchange text, symbol text, from_ms bigint, to_ms bigint, reason text,
-     primary key (exchange, symbol, from_ms))
-alerts(id uuid primary key, symbol text, direction text, price numeric,
-       target_kind text, target text, created_ms bigint, fired_ms bigint null)
-outbox(id bigserial primary key, alert_id uuid, text text, created_ms bigint)
-```
+Exchanges repeat recent trades after a reconnect: Kraken is subscribed with `snapshot: true` (the last 50 trades), Coinbase sends the last match once. Coinbase therefore cannot refill an outage; a gap row says so.
 
-Candles are upserted in batches, one transaction per batch. A retention job deletes candles older than a set age (default 7 days for 1 s, 90 days for 1 min) so the demo cannot grow without limit.
+## Gaps
+
+A gap row is written when a connection drops, with the start at the last frame that arrived, and is written again with a later end every second while the outage lasts (so a stop during an outage keeps it). It ends at the first readable frame after the next subscribe. The engine also saves when each feed was last alive (`feed_state`). After a restart, a gap opens only if the feed was away longer than the lateness allowance, and ends when the feed answers again. A quiet but connected symbol is not a gap.
+
+## Writing to PostgreSQL
+
+The engine never waits for the database. It hands a merged batch to a writer task through a channel of one. If a write fails or takes more than 10 s, the writer retries; meanwhile the engine keeps reading and merges new changes into one waiting batch (the newest version of each candle wins, at most 200,000 candles are kept). One transaction holds the candle upserts, the incomplete marks, the gaps, the builder states and the alive times.
+
+## Restart and crash
+
+* Clean stop (SIGTERM from `docker stop`, or Ctrl-C): the feeds stop, the engine drains its queue and writes a final batch with every open candle and state. Nothing is lost. If that last write fails the process exits with code 2.
+* Crash (kill -9, power loss): the database holds everything up to the last committed batch (a batch is handed over every second, or earlier when 500 candles changed). Trades received after that, about one second, are lost unless the exchange sends them again. Kraken's snapshot of the last 50 trades does that; they are matched by trade id against the saved ids, so the hole is filled without doubling. A gap row records the stop.
+* The state saved with each batch holds the last 10,000 trade ids per symbol, which is about 110 KB of JSON per symbol and per second while trades arrive. This is a known cost; see the report.
+
+## What is tested
+
+* Core: unit tests and property tests (values are consistent; arrival order inside the allowance does not matter; a restart at any point, with equal timestamps and out-of-order arrival, gives the same candles). Not covered by properties yet: repeated ids and late trades together.
+* Exchange parsers: frames copied from the public docs.
+* Feed: a fake exchange on localhost that drops the connection, goes silent, sends garbage, and a cancel during backoff.
+* Engine: gap life cycle, hold of the wall clock, repeated trades after a reconnect, future-stamped trades, a host clock that runs ahead, a saved clock that is ahead, and `run_engine` against a database that stalls and fails (paused Tokio time).
+* PostgreSQL (CI): upsert rules, paging, gaps, retention, and a restart from the database (an in-process drop after a commit, not a SIGKILL).
+* Planned and not done yet: a SIGKILL test of the real binary, SIGTERM test of the real binary, the browser test.
+
+## Tables
+
+See `migrations/`. `candles` (primary key exchange, symbol, interval, open time; `closed`, `incomplete`), `gaps`, `builder_state`, `feed_state`, `alerts`, `outbox`.
+A retention job deletes candles older than a set age (default 7 days for 1 s, 90 days for 1 min) so the demo cannot grow without limit.
 
 ## Flow
 
 ```
-exchange WebSocket -> adapter -> Trade -> CandleBuilder (per symbol) -> updated candles -> broadcast -> browsers
-                                                                     -> closed + open candles -> batch writer -> PostgreSQL
-replay file  ------> same Trade stream
+exchange WebSocket -> adapter -> Trade -> engine (CandleBuilder per symbol) -> live broadcast -> browsers, alert checks
+                                                                      -> merged batches -> writer task -> PostgreSQL
+replay source ------> same Trade stream
 ```
 
-Each browser has a small bounded queue. A slow browser drops its oldest messages and is told so; it never blocks the others and memory stays bounded.
+Each browser reads from one shared ring (4096 candles). A slow browser loses its oldest messages and is told so (`lagged`); a write that blocks for 5 s closes its connection. It never blocks the others and memory stays bounded.
