@@ -164,7 +164,7 @@ async fn history_paging_and_gaps() {
         2
     );
 
-    let gaps: Vec<GapRow> = store.gaps(ex, "ETH/USD", 0).await.unwrap();
+    let gaps: Vec<GapRow> = store.gaps(ex, "ETH/USD", 0, None, 100).await.unwrap();
     assert_eq!(
         (gaps.len(), gaps[0].from_ms, gaps[0].to_ms),
         (1, T0 + 10_000, T0 + 20_000)
@@ -261,7 +261,7 @@ async fn a_late_trade_for_a_second_with_no_candle_is_kept_as_a_gap() {
         rows.iter().all(|c| c.candle.open_ms != T0 + 4_000),
         "there is no candle for that second"
     );
-    let gaps = store.gaps(ex, "BTC/USD", 0).await.unwrap();
+    let gaps = store.gaps(ex, "BTC/USD", 0, None, 100).await.unwrap();
     assert!(
         gaps.iter()
             .any(|g| g.from_ms == T0 + 4_000 && g.to_ms == T0 + 5_000 && g.reason.contains("late")),

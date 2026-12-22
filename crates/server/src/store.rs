@@ -42,16 +42,22 @@ impl StoreError {
 
 impl Store {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
+        Self::connect_with(url, 8, std::time::Duration::from_secs(10)).await
+    }
+
+    /// Like `connect`, with the size of the pool and how long a query waits for a free connection.
+    /// Tests use a pool of one that they hold, to make the database look away.
+    pub async fn connect_with(
+        url: &str,
+        max_connections: u32,
+        acquire_timeout: std::time::Duration,
+    ) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(std::time::Duration::from_secs(10))
+            .max_connections(max_connections)
+            .acquire_timeout(acquire_timeout)
             .connect(url)
             .await?;
         Ok(Self { pool })
-    }
-
-    pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -251,19 +257,26 @@ impl Store {
         Ok(())
     }
 
+    /// The gaps of one series that overlap the time from `since_ms` up to (not including) `until_ms`,
+    /// oldest first. At most `limit` rows, the newest ones if there are more.
     pub async fn gaps(
         &self,
         exchange: &str,
         symbol: &str,
         since_ms: i64,
+        until_ms: Option<i64>,
+        limit: i64,
     ) -> Result<Vec<GapRow>, StoreError> {
-        let rows = sqlx::query("SELECT from_ms, to_ms, reason FROM gaps WHERE exchange = $1 AND symbol = $2 AND to_ms >= $3 ORDER BY from_ms")
+        let rows = sqlx::query("SELECT from_ms, to_ms, reason FROM gaps WHERE exchange = $1 AND symbol = $2 AND to_ms >= $3 AND from_ms < $4 ORDER BY from_ms DESC LIMIT $5")
             .bind(exchange)
             .bind(symbol)
             .bind(since_ms)
+            .bind(until_ms.unwrap_or(i64::MAX))
+            .bind(limit.clamp(1, 1000))
             .fetch_all(&self.pool)
             .await?;
-        rows.iter()
+        let mut out: Vec<GapRow> = rows
+            .iter()
             .map(|r| {
                 Ok(GapRow {
                     exchange: exchange.to_owned(),
@@ -273,7 +286,23 @@ impl Store {
                     reason: r.try_get("reason")?,
                 })
             })
-            .collect()
+            .collect::<Result<_, sqlx::Error>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// A secret kept in the database: made on first use and the same afterwards.
+    pub async fn secret(&self, name: &str) -> Result<String, StoreError> {
+        let candidate = uuid::Uuid::new_v4().simple().to_string();
+        sqlx::query("INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING")
+            .bind(name)
+            .bind(&candidate)
+            .execute(&self.pool)
+            .await?;
+        Ok(sqlx::query_scalar("SELECT value FROM meta WHERE key = $1")
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     /// Deletes old rows. Returns how many candles went.

@@ -2,6 +2,8 @@
 CREATE TABLE alerts (
     id         text    PRIMARY KEY,
     client     text    NOT NULL,
+    -- a keyed hash of the address that made it, to limit alerts per address; not the address
+    owner      text    NOT NULL DEFAULT '',
     exchange   text    NOT NULL,
     symbol     text    NOT NULL,
     direction  text    NOT NULL,
@@ -17,6 +19,8 @@ CREATE TABLE outbox (
     client     text   NOT NULL,
     alert_id   text   NOT NULL,
     text       text   NOT NULL,
+    -- the same facts as fields, so the page can write the message in its own language
+    data       jsonb  NOT NULL DEFAULT '{}'::jsonb,
     created_ms bigint NOT NULL
 );
 CREATE INDEX outbox_client ON outbox (client, id DESC);

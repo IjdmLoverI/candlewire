@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -18,6 +19,7 @@ use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use crate::alerts::{Alert, AlertError, AlertService, Direction, OutboxEntry, Target};
+use crate::config::Cidr;
 use crate::engine::{ExCandle, GapRow};
 use crate::metrics;
 use crate::now_ms;
@@ -71,7 +73,7 @@ pub struct AppState {
     pub ws_slots: Arc<Semaphore>,
     pub limiter: Arc<IpLimiter>,
     /// Proxies whose `X-Forwarded-For` is believed. Empty means nobody: the peer address is used.
-    pub trusted_proxies: Arc<Vec<IpAddr>>,
+    pub trusted_proxies: Arc<Vec<Cidr>>,
     /// How many live sockets one address may hold.
     pub ws_per_ip: usize,
     /// New alerts one address may create in a minute.
@@ -79,20 +81,46 @@ pub struct AppState {
     pub ws_ips: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
-/// The address of the caller. `X-Forwarded-For` counts only when the direct peer is a trusted proxy,
-/// and then the last address in it that is not itself a trusted proxy is used (earlier ones are written by the client).
-pub fn client_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[IpAddr]) -> IpAddr {
-    if !trusted.contains(&peer) {
+/// The address of the caller. `X-Forwarded-For` counts only when the direct peer is a trusted proxy
+/// (an address or a range). Then all header lines are read in order and the last address that is not
+/// itself a trusted proxy is used: earlier ones are written by the client. A hop that cannot be read
+/// (not an address, or a line that is not text) is not skipped: the peer is used instead.
+pub fn client_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[Cidr]) -> IpAddr {
+    let peer = peer.to_canonical();
+    let is_proxy = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
+    if !is_proxy(peer) {
         return peer;
     }
-    let Some(list) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) else {
-        return peer;
-    };
-    list.split(',')
-        .rev()
-        .filter_map(|p| p.trim().parse::<IpAddr>().ok())
-        .find(|ip| !trusted.contains(ip))
-        .unwrap_or(peer)
+    let mut hops: Vec<&str> = Vec::new();
+    for line in headers.get_all("x-forwarded-for") {
+        match line.to_str() {
+            Ok(text) => hops.extend(text.split(',')),
+            Err(_) => return peer,
+        }
+    }
+    for hop in hops.iter().rev() {
+        let hop = hop.trim();
+        // An address, or an address with a port ("203.0.113.9:51820", "[2001:db8::1]:443").
+        let ip = hop
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| hop.parse::<SocketAddr>().ok().map(|a| a.ip()));
+        match ip.map(|i| i.to_canonical()) {
+            Some(ip) if !is_proxy(ip) => return ip,
+            Some(_) => {}
+            None => return peer,
+        }
+    }
+    peer
+}
+
+/// What the per-address limits count: the address itself for IPv4, the /64 for IPv6 (one customer
+/// holds at least that much, so cheap rotation inside it must not give a fresh budget).
+pub fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+    }
 }
 
 /// Counts a socket for its address and gives the place back when dropped.
@@ -143,9 +171,9 @@ impl From<AlertError> for ApiError {
     fn from(e: AlertError) -> Self {
         match e {
             AlertError::Storage => server_error(e),
-            AlertError::TooManyForClient(_) | AlertError::Full => {
-                ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string())
-            }
+            AlertError::TooManyForClient(_)
+            | AlertError::TooManyForAddress(_)
+            | AlertError::Full => ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
             other => bad(other.to_string()),
         }
     }
@@ -226,8 +254,25 @@ pub fn router(state: AppState) -> Router {
         .route("/api/outbox", get(outbox))
         .route("/ws", get(ws_upgrade))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(middleware::from_fn(request_timeout))
         .layer(middleware::map_response(security_headers))
         .with_state(state)
+}
+
+/// Every request except the live socket gets 15 s in all. A client that sends half a request and stops
+/// would otherwise hold its connection, and a stop of the service, for ever.
+async fn request_timeout(request: axum::extract::Request, next: middleware::Next) -> Response {
+    if request.uri().path() == "/ws" {
+        return next.run(request).await;
+    }
+    match timeout(Duration::from_secs(15), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => ApiError(
+            StatusCode::REQUEST_TIMEOUT,
+            "the request took too long".into(),
+        )
+        .into_response(),
+    }
 }
 
 fn asset(content_type: &'static str, body: &[u8]) -> Response {
@@ -243,7 +288,7 @@ fn asset(content_type: &'static str, body: &[u8]) -> Response {
 
 async fn security_headers(mut response: Response) -> Response {
     let h = response.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; style-src 'self' 'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='; script-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; style-src 'self' 'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='; script-src 'self'; connect-src 'self'; form-action 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -332,10 +377,20 @@ fn known(st: &AppState, exchange: &str, symbol: &str) -> bool {
         .any(|s| s.exchange == exchange && s.symbol == symbol)
 }
 
+fn query_error(_: QueryRejection) -> ApiError {
+    bad("a parameter is missing or not valid")
+}
+
+fn json_error(e: JsonRejection) -> ApiError {
+    // The framework's own text repeats the parser's words; a short fixed text is enough.
+    ApiError(e.status(), "the request body is not valid".into())
+}
+
 async fn candles(
     State(st): State<AppState>,
-    Query(q): Query<CandleQuery>,
+    q: Result<Query<CandleQuery>, QueryRejection>,
 ) -> Result<Json<CandlePage>, ApiError> {
+    let Query(q) = q.map_err(query_error)?;
     let interval = Interval::parse(&q.interval).ok_or_else(|| bad("interval must be 1s or 1m"))?;
     if !known(&st, &q.exchange, &q.symbol) {
         return Err(bad("unknown exchange or symbol"));
@@ -356,10 +411,12 @@ async fn candles(
     };
     let mut out = rows;
     out.reverse();
+    // The gaps of this page only: from its first candle to where the next page starts.
+    // An empty page has no first candle; then the newest gaps are the only explanation there is.
     let since = out.first().map_or(0, |c| c.candle.open_ms);
     let gaps = st
         .store
-        .gaps(&q.exchange, &q.symbol, since)
+        .gaps(&q.exchange, &q.symbol, since, q.before, 100)
         .await
         .map_err(server_error)?;
     Ok(Json(CandlePage {
@@ -399,13 +456,14 @@ async fn create_alert(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<NewAlert>,
+    body: Result<Json<NewAlert>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Alert>), ApiError> {
     let client = client_id(&headers)?;
-    let ip = client_ip(&headers, addr.ip(), &st.trusted_proxies).to_string();
+    let Json(body) = body.map_err(json_error)?;
+    let ip = limit_key(client_ip(&headers, addr.ip(), &st.trusted_proxies));
     if !st
         .limiter
-        .allow(&ip, st.alerts_per_min, Duration::from_secs(60))
+        .allow(&ip.to_string(), st.alerts_per_min, Duration::from_secs(60))
     {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -415,10 +473,12 @@ async fn create_alert(
     if !known(&st, &body.exchange, &body.symbol) {
         return Err(bad("unknown exchange or symbol"));
     }
+    let owner = st.alerts.owner(ip);
     let alert = st
         .alerts
         .create(
             &client,
+            &owner,
             &body.exchange,
             &body.symbol,
             body.direction,
@@ -434,10 +494,7 @@ async fn list_alerts(
     headers: HeaderMap,
 ) -> Result<Json<Vec<Alert>>, ApiError> {
     let client = client_id(&headers)?;
-    let mut alerts = st.alerts.list(&client).await.map_err(server_error)?;
-    // The webhook address and chat id belong to the owner only; the list is only ever the owner's own.
-    alerts.iter_mut().for_each(|a| a.client.clear());
-    Ok(Json(alerts))
+    Ok(Json(st.alerts.list(&client).await.map_err(server_error)?))
 }
 
 async fn delete_alert(
@@ -472,14 +529,15 @@ async fn ws_upgrade(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<WsQuery>,
+    q: Result<Query<WsQuery>, QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    let Query(q) = q.map_err(query_error)?;
     let interval = Interval::parse(&q.interval).ok_or_else(|| bad("interval must be 1s or 1m"))?;
     if !known(&st, &q.exchange, &q.symbol) {
         return Err(bad("unknown exchange or symbol"));
     }
-    let ip = client_ip(&headers, addr.ip(), &st.trusted_proxies);
+    let ip = limit_key(client_ip(&headers, addr.ip(), &st.trusted_proxies));
     let ip_guard = {
         let mut map = st
             .ws_ips
@@ -517,18 +575,29 @@ async fn ws_upgrade(
         }))
 }
 
-/// The state of one exchange feed, as the page needs it: is the feed connected, how old is the last trade.
-fn status_message(status: &Status, exchange: &str) -> String {
-    let info = status.snapshot().remove(exchange).unwrap_or_default();
+/// The state of one symbol on one exchange feed, as the page needs it: is the feed connected, has the
+/// exchange accepted this symbol, when was its last trade. Everything is about this symbol, so a quiet
+/// or refused symbol does not borrow the state of a busy one.
+fn status_message(status: &Status, exchange: &str, symbol: &str) -> String {
+    let source = status.snapshot().remove(exchange).unwrap_or_default();
+    let sym = source.symbols.get(symbol).cloned().unwrap_or_default();
+    // An error that names the symbol is shown. One that names none is shown only while this symbol is
+    // not subscribed (a refused subscribe message), not on symbols that work.
+    let error = sym.error.clone().or_else(|| {
+        if sym.subscribed {
+            None
+        } else {
+            source.error.clone()
+        }
+    });
     serde_json::json!({
         "type": "status",
-        "connected": info.connected,
-        "last_trade_ms": info.last_trade_ms,
-        "last_used_ms": info.last_used_ms,
-        "refused_since_used": info.refused_since_used,
-        "error": info.error,
-        "subscribed": info.subscribed,
-        "last_change_ms": info.last_change_ms,
+        "connected": source.connected,
+        "subscribed": sym.subscribed,
+        "last_trade_ms": sym.last_trade_ms,
+        "stuck": source.refused_since_used >= 20,
+        "error": error,
+        "last_change_ms": (source.last_change_ms > 0).then_some(source.last_change_ms),
         "now_ms": now_ms(),
     })
     .to_string()
@@ -576,7 +645,7 @@ async fn client_loop(
                 }
             }
             _ = status_tick.tick() => {
-                let text = status_message(&status, &exchange);
+                let text = status_message(&status, &exchange, &symbol);
                 if !matches!(timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
                     metrics::get().ws_closed_slow.inc();
                     break;
@@ -592,6 +661,7 @@ async fn client_loop(
 
 /// Feeds alert checks from the live stream: every 1-second candle that is still open (a candle sent
 /// again when it closes is old news and is skipped). Also forgets week-old alerts once a minute.
+/// It never waits for the database: triggered alerts go to a queue that a worker writes down.
 pub async fn run_alert_checks(
     alerts: Arc<AlertService>,
     mut rx: broadcast::Receiver<ExCandle>,
@@ -604,9 +674,14 @@ pub async fn run_alert_checks(
             _ = minute.tick() => alerts.expire(now_ms()),
             received = rx.recv() => match received {
                 Ok(c) if c.candle.interval == Interval::Second && !c.closed => {
-                    alerts.on_candle(&c.exchange, &c.candle.symbol, c.candle.open_ms, c.candle.high, c.candle.low, c.candle.close).await;
+                    alerts.on_candle(&c.exchange, &c.candle.symbol, c.candle.open_ms, c.candle.high, c.candle.low, c.candle.close);
                 }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    // Candles were skipped. The high and low of the next candle of a series still
+                    // cover what happened inside its second, but a whole skipped second is not seen.
+                    metrics::get().alert_checks_lagged.add(n);
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         }
@@ -627,9 +702,4 @@ pub fn symbol_list(sources: &[String], symbols: &[String]) -> Vec<SymbolInfo> {
         }
     }
     out
-}
-
-/// Time of the newest data, for tests that wait for the first candle.
-pub fn unix_ms() -> i64 {
-    now_ms()
 }

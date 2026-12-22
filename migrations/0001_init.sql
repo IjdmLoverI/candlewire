@@ -43,3 +43,9 @@ CREATE TABLE feed_state (
     -- true after a clean stop; false while running, so a start after a crash can tell
     clean    boolean NOT NULL DEFAULT false
 );
+
+-- Small facts the server keeps for itself, for example the secret that hashes addresses.
+CREATE TABLE meta (
+    key   text PRIMARY KEY,
+    value text NOT NULL
+);
