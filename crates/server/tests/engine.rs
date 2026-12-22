@@ -647,27 +647,42 @@ fn k_connect(e: &mut Engine, at: i64) {
     );
 }
 
-fn minute_trades(e: &mut Engine) -> u32 {
-    e.take_batch()
-        .candles
-        .iter()
-        .filter(|c| c.candle.interval == Interval::Minute)
-        .map(|c| c.candle.trades)
-        .sum()
+/// The newest count of trades in each minute candle, over all batches and engines of one scenario.
+#[derive(Default)]
+struct Tally(HashMap<i64, u32>);
+
+impl Tally {
+    fn absorb(&mut self, batch: &Batch) {
+        for c in batch
+            .candles
+            .iter()
+            .filter(|c| c.candle.interval == Interval::Minute)
+        {
+            self.0.insert(c.candle.open_ms, c.candle.trades);
+        }
+    }
+
+    fn take(&mut self, e: &mut Engine) {
+        self.absorb(&e.take_batch());
+    }
+
+    fn total(&self) -> u32 {
+        self.0.values().sum()
+    }
 }
 
-/// An hour of live trades, one a second with 50 ms latency, starting at `from`. Returns how many were used.
-fn live_hour(e: &mut Engine, from: i64, first_id: u32) -> u32 {
+/// An hour of live trades, one a second with 50 ms latency, starting at `from`.
+fn live_hour(e: &mut Engine, from: i64, first_id: u32) {
     for i in 0..3600u32 {
         let ts = from + i64::from(i) * 1_000;
         e.on_event_at(kraken(k_trade(first_id + i, ts)), ts + 50);
     }
-    minute_trades(e)
 }
 
 /// Stops the engine cleanly and starts a new one from what it saved, as a restart would.
-fn restart(e: &mut Engine, now: i64) -> Engine {
+fn restart(e: &mut Engine, tally: &mut Tally, now: i64) -> Engine {
     let batch = e.final_batch(now);
+    tally.absorb(&batch);
     let clean = batch.clean_stop;
     let restored: Restored = batch
         .states
@@ -687,7 +702,7 @@ fn restart(e: &mut Engine, now: i64) -> Engine {
 #[test]
 fn a_kraken_start_with_old_repeated_trades_still_uses_every_live_trade() {
     for with_restart in [false, true] {
-        let mut e = engine();
+        let (mut e, mut tally) = (engine(), Tally::default());
         k_connect(&mut e, T0);
         // The snapshot: 50 trades 5 s apart, the newest 20 s old, all read at once.
         for i in 0..50u32 {
@@ -696,19 +711,15 @@ fn a_kraken_start_with_old_repeated_trades_still_uses_every_live_trade() {
                 T0 + 10,
             );
         }
-        assert_eq!(minute_trades(&mut e), 50, "the old trades are used too");
-        let mut e = if with_restart {
-            let mut n = restart(&mut e, T0 + 500);
-            k_connect(&mut n, T0 + 1_500);
-            n
-        } else {
-            e
-        };
-        assert_eq!(
-            live_hour(&mut e, T0 + 5_000, 1_000),
-            3600,
-            "restart: {with_restart}"
-        );
+        tally.take(&mut e);
+        assert_eq!(tally.total(), 50, "the old trades are used too");
+        if with_restart {
+            e = restart(&mut e, &mut tally, T0 + 500);
+            k_connect(&mut e, T0 + 1_500);
+        }
+        live_hour(&mut e, T0 + 5_000, 1_000);
+        tally.take(&mut e);
+        assert_eq!(tally.total(), 50 + 3600, "restart: {with_restart}");
     }
 }
 
@@ -716,29 +727,24 @@ fn a_kraken_start_with_old_repeated_trades_still_uses_every_live_trade() {
 fn one_fifteen_second_old_first_trade_does_not_spoil_the_clock() {
     // Coinbase sends its last match on subscribe; it can be old.
     for with_restart in [false, true] {
-        let mut e = engine();
+        let (mut e, mut tally) = (engine(), Tally::default());
         k_connect(&mut e, T0);
         e.on_event_at(kraken(k_trade(1, T0 - 15_000)), T0 + 10);
-        let _ = minute_trades(&mut e);
-        let mut e = if with_restart {
-            let mut n = restart(&mut e, T0 + 500);
-            k_connect(&mut n, T0 + 1_500);
-            n
-        } else {
-            e
-        };
-        assert_eq!(
-            live_hour(&mut e, T0 + 5_000, 1_000),
-            3600,
-            "restart: {with_restart}"
-        );
+        tally.take(&mut e);
+        if with_restart {
+            e = restart(&mut e, &mut tally, T0 + 500);
+            k_connect(&mut e, T0 + 1_500);
+        }
+        live_hour(&mut e, T0 + 5_000, 1_000);
+        tally.take(&mut e);
+        assert_eq!(tally.total(), 1 + 3600, "restart: {with_restart}");
     }
 }
 
 #[test]
 fn a_fifteen_second_outage_with_repeated_trades_does_not_spoil_the_clock() {
     for with_restart in [false, true] {
-        let mut e = engine();
+        let (mut e, mut tally) = (engine(), Tally::default());
         k_connect(&mut e, T0);
         for i in 0..100u32 {
             let ts = T0 + i64::from(i) * 1_000;
@@ -760,19 +766,15 @@ fn a_fifteen_second_outage_with_repeated_trades_does_not_spoil_the_clock() {
             e.on_event_at(kraken(k_trade(i, T0 + i64::from(i) * 1_000)), back + 10);
             // repeated
         }
-        let _ = minute_trades(&mut e);
-        let mut e = if with_restart {
-            let mut n = restart(&mut e, back + 500);
-            k_connect(&mut n, back + 1_500);
-            n
-        } else {
-            e
-        };
-        assert_eq!(
-            live_hour(&mut e, back + 5_000, 1_000),
-            3600,
-            "restart: {with_restart}"
-        );
+        tally.take(&mut e);
+        assert_eq!(tally.total(), 100, "the repeats were not counted twice");
+        if with_restart {
+            e = restart(&mut e, &mut tally, back + 500);
+            k_connect(&mut e, back + 1_500);
+        }
+        live_hour(&mut e, back + 5_000, 1_000);
+        tally.take(&mut e);
+        assert_eq!(tally.total(), 100 + 3600, "restart: {with_restart}");
     }
 }
 
@@ -787,7 +789,9 @@ fn a_host_clock_far_behind_is_loud_and_makes_healthz_bad() {
         let wall = T0 + i64::from(i) * 1_000;
         e.on_event_at(kraken(k_trade(i, wall + 15_000)), wall);
     }
-    assert_eq!(minute_trades(&mut e), 0, "nothing was used");
+    let mut tally = Tally::default();
+    tally.take(&mut e);
+    assert_eq!(tally.total(), 0, "nothing was used");
     assert!(status.snapshot()["kraken"].refused_since_used >= 20);
 }
 
