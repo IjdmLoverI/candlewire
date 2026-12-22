@@ -150,7 +150,7 @@
     const badge = $("status");
     const text = $("status-text");
     if (text.textContent !== label) text.textContent = label; // a live region is read when its text changes
-    $("status-age").textContent = s.kind === "stale" ? `${s.age} ${t("secondsShort")}` : "";
+    $("status-age").textContent = s.kind === "stale" ? ` ${s.age} ${t("secondsShort")}` : "";
     const good = s.kind === "live" || s.kind === "replay";
     const cls = "badge " + (good ? "ok" : "bad");
     if (badge.className !== cls) badge.className = cls;
