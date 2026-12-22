@@ -51,7 +51,8 @@ jobs:
 
   web:
     name: Image, docker compose, browser tests
-    runs-on: ubuntu-latest
+    # Playwright does not support the newest ubuntu-latest yet.
+    runs-on: ubuntu-24.04
     needs: checks
     timeout-minutes: 40
     steps:
