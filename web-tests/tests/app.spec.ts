@@ -78,12 +78,14 @@ test("a price alert fires and shows up in the outbox", async ({ page }) => {
   await expect(page.locator("#alerts li").first()).toContainText("fired", { timeout: 20_000 });
   // The five-alert limit is reported, not silent.
   await page.locator("#a-direction").selectOption("below");
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 5; i++) {
     await page.locator("#a-price").fill(`${1 + i}`);
     await page.getByRole("button", { name: "Add alert" }).click();
-    await expect(page.locator("#a-msg")).not.toHaveText("");
+    await expect(page.locator("#a-price")).toHaveValue(""); // the page clears the field when the alert was accepted
   }
-  await expect(page.locator("#a-msg")).toContainText(/limit|many/i);
+  await page.locator("#a-price").fill("6");
+  await page.getByRole("button", { name: "Add alert" }).click();
+  await expect(page.locator("#a-msg")).toContainText(/limit/i);
   await page.getByRole("button", { name: /Remove/ }).first().click();
   await expect(page.locator("#a-msg")).toContainText("removed");
 });
