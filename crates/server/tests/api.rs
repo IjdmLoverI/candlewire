@@ -459,12 +459,18 @@ async fn a_websocket_gets_only_its_own_series_and_a_bad_request_is_refused() {
     minute.candle.interval = Interval::Minute;
     a.live.send(minute).unwrap();
     a.live.send(candle(T0, 123)).unwrap();
-    let msg = tokio::time::timeout(Duration::from_secs(5), sock.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    // The first message may be the feed status; the next candle is the one asked for.
+    let v: Value = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), sock.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        if v["type"] != "status" {
+            break v;
+        }
+    };
     assert_eq!(
         (
             v["interval"].as_str().unwrap(),
