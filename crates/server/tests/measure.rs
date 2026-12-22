@@ -163,8 +163,12 @@ async fn measure() {
     while Instant::now() < until {
         if let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(m.to_text().unwrap_or("")) {
-                if let Some(ts) = v["last_ts_ms"].as_i64() {
-                    delays.push(candlewire_server::now_ms() - ts);
+                // Only updates caused by a trade. A candle that closes is sent again about 2 s later
+                // (the lateness allowance), which is not a delay.
+                if v["closed"] != true {
+                    if let Some(ts) = v["last_ts_ms"].as_i64() {
+                        delays.push(candlewire_server::now_ms() - ts);
+                    }
                 }
             }
         }
