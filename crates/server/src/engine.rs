@@ -196,6 +196,9 @@ pub struct EngineConfig {
     /// After a (re)connect, quiet candles are not closed by the wall clock for this long, so the
     /// trades the exchange repeats on subscribe can still be read.
     pub settle_ms: i64,
+    /// Close quiet candles by the wall clock. Turn off when replaying recorded history, where only
+    /// the times of the trades may move the clock.
+    pub wall_clock: bool,
 }
 
 impl Default for EngineConfig {
@@ -204,6 +207,7 @@ impl Default for EngineConfig {
             builder: BuilderConfig::default(),
             max_future_ms: 10_000,
             settle_ms: 3_000,
+            wall_clock: true,
         }
     }
 }
@@ -518,6 +522,9 @@ impl Engine {
     /// Closes candles of quiet markets by the exchange's clock (host clock minus the measured offset).
     /// Skipped for a feed that is down or has just reconnected. `wall_ms` is Unix milliseconds.
     pub fn tick(&mut self, wall_ms: i64) {
+        if !self.cfg.wall_clock {
+            return;
+        }
         let mut closed: Vec<(String, Candle)> = Vec::new();
         let links = &self.links;
         let offsets = &self.offsets;

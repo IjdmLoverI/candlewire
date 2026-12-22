@@ -126,7 +126,7 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
         }
         let now = now_ms();
         for (i, symbol) in cfg.symbols.iter().enumerate() {
-            for k in 0..per_tick {
+            for _ in 0..per_tick {
                 let step = i64::try_from(rng.below(41)).unwrap_or(0) - 20;
                 let cents = (prices[i] + prices[i] * step / 20_000).max(1);
                 prices[i] = cents;
@@ -134,7 +134,7 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
                 let trade = Trade {
                     symbol: symbol.clone(),
                     id: format!("{run}-{next_id}"),
-                    ts_ms: now - i64::from(per_tick - 1 - k) * 100 / i64::from(per_tick),
+                    ts_ms: now,
                     price: Decimal::new(cents, 2),
                     qty: Decimal::new(i64::try_from(rng.below(500) + 1).unwrap_or(1), 3),
                     side: None,

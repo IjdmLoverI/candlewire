@@ -189,6 +189,22 @@ fn the_wall_clock_does_not_close_candles_while_the_feed_is_down_or_settling() {
 }
 
 #[test]
+fn replaying_history_is_driven_by_trade_times_only() {
+    use candlewire_server::engine::EngineConfig;
+    let cfg = EngineConfig {
+        wall_clock: false,
+        ..EngineConfig::default()
+    };
+    let mut e = Engine::with_config(cfg, HashMap::new(), None);
+    e.on_event_at(event(trade(1, T0 + 100, 1)), T0 + 100);
+    e.tick(T0 + 3_600_000); // an hour of wall time passes: nothing closes
+    e.on_event_at(event(trade(2, T0 + 200, 1)), T0 + 3_600_100);
+    let b = e.take_batch();
+    assert!(b.candles.iter().all(|c| !c.closed));
+    assert_eq!(minute_volume(&b), Decimal::new(2, 0));
+}
+
+#[test]
 fn trades_repeated_after_a_reconnect_reach_the_open_candles() {
     let mut e = engine();
     e.on_event_at(connected(T0), T0);

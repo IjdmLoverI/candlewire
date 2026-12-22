@@ -7,7 +7,7 @@ use candlewire_core::BuilderConfig;
 use candlewire_server::alerts::{AlertService, Delivery};
 use candlewire_server::api::{self, AppState, IpLimiter, MAX_WS_CLIENTS};
 use candlewire_server::config::Config;
-use candlewire_server::engine::{run_engine, BatchSink, Engine, WriterConfig};
+use candlewire_server::engine::{run_engine, BatchSink, Engine, EngineConfig, WriterConfig};
 use candlewire_server::feed::{run_feed, FeedConfig, FeedEvent};
 use candlewire_server::replay::{run_replay, ReplayConfig};
 use candlewire_server::status::Status;
@@ -19,6 +19,14 @@ use tracing::{error, info};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `candlewire --healthcheck` is what the container health check runs: one request to /healthz.
+    if std::env::args().any(|a| a == "--healthcheck") {
+        return if healthcheck().await {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -58,8 +66,14 @@ async fn run() -> anyhow::Result<bool> {
     let status = Arc::new(Status::default());
     let (live, _) = broadcast::channel(4096);
     let (tx, rx) = mpsc::channel::<FeedEvent>(10_000);
-    let mut engine = Engine::new(BuilderConfig::default(), restored, Some(live.clone()))
-        .with_status(status.clone());
+    // Replaying recorded history: only the trades' own times may move the clock.
+    let engine_cfg = EngineConfig {
+        builder: BuilderConfig::default(),
+        wall_clock: !cfg.replay_fixed,
+        ..EngineConfig::default()
+    };
+    let mut engine =
+        Engine::with_config(engine_cfg, restored, Some(live.clone())).with_status(status.clone());
     engine.resume(alive, now_ms());
     let sink: Arc<dyn BatchSink> = store.clone();
     let engine_task = tokio::spawn(run_engine(engine, rx, Some(sink), WriterConfig::default()));
@@ -204,4 +218,28 @@ async fn wait_for_stop() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Asks the running server for /healthz without any extra tools in the image. True when it answers 200.
+async fn healthcheck() -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listen = std::env::var("CANDLEWIRE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3350".into());
+    let port = listen.rsplit(':').next().unwrap_or("3350");
+    let attempt = async {
+        let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .ok()?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .await
+            .ok()?;
+        let mut head = vec![0u8; 64];
+        let n = stream.read(&mut head).await.ok()?;
+        Some(String::from_utf8_lossy(&head[..n]).contains(" 200 "))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(4), attempt)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
