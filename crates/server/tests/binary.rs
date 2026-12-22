@@ -269,10 +269,20 @@ async fn sigkill_in_the_middle_then_a_restart_loses_and_doubles_no_candle() {
     assert_eq!(wait_exit(&mut child, 60).code(), Some(0));
 
     let got = candles(&pool).await;
-    assert_eq!(
+    let keys = |rows: &[Row8]| {
+        rows.iter()
+            .map(|r| (r.0.clone(), r.1))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (gk, wk) = (keys(&got), keys(&want));
+    let missing: Vec<_> = wk.difference(&gk).take(12).collect();
+    let extra: Vec<_> = gk.difference(&wk).take(12).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty() && got.len() == want.len(),
+        "none lost, none doubled: got {} want {}; missing {missing:?}; extra {extra:?}; first trade resumed at index {}",
         got.len(),
         want.len(),
-        "the same number of candles: none lost, none doubled"
+        seen.saturating_sub(50)
     );
     for (g, w) in got.iter().zip(&want) {
         assert_eq!(g, w);
