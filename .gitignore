@@ -1,0 +1,7 @@
+/target/
+.env*
+!.env.example
+/shots/
+/test-results/
+/playwright-report/
+node_modules/
