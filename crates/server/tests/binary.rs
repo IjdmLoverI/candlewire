@@ -121,15 +121,26 @@ fn wait_exit(child: &mut Child, secs: u64) -> std::process::ExitStatus {
     }
 }
 
-type Row8 = (String, i64, String, String, String, String, String, i32);
+type Row8 = (
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i32,
+    bool,
+    bool,
+);
 
 async fn candles(pool: &PgPool) -> Vec<Row8> {
-    sqlx::query("SELECT interval, open_ms, open::text, high::text, low::text, close::text, volume::text, trades FROM candles ORDER BY interval, open_ms")
+    sqlx::query("SELECT interval, open_ms, open::text, high::text, low::text, close::text, volume::text, trades, closed, incomplete FROM candles ORDER BY interval, open_ms")
         .fetch_all(pool)
         .await
         .unwrap()
         .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9)))
         .collect()
 }
 
@@ -288,8 +299,15 @@ async fn sigkill_in_the_middle_then_a_restart_loses_and_doubles_no_candle() {
         seen.saturating_sub(50)
     );
     for (g, w) in got.iter().zip(&want) {
-        assert_eq!(g, w);
+        assert_eq!(g, w, "every column, closed and incomplete included");
     }
+    // The restart came well inside two seconds, but the stop was a crash, so the missing time is recorded.
+    let gaps: i64 = sqlx::query("SELECT count(*) FROM gaps WHERE reason = 'restart after a crash'")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+    assert!(gaps >= 1, "a crash always leaves a gap row");
     pool.close().await;
     ref_pool.close().await;
     victim.drop_it().await;

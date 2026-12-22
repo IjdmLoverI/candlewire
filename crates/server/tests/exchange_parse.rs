@@ -49,7 +49,7 @@ fn kraken_batch_is_sorted_and_reads_small_and_exponent_numbers() {
 fn kraken_other_frames_are_alive_and_errors_are_errors() {
     assert_eq!(
         Kraken.parse(KRAKEN_ACK).unwrap(),
-        Message::Subscribed("MATIC/USD".into())
+        Message::Subscribed(vec!["MATIC/USD".into()])
     );
     assert_eq!(Kraken.parse(KRAKEN_STATUS).unwrap(), Message::Alive);
     assert_eq!(
@@ -88,6 +88,15 @@ fn coinbase_match_uses_common_symbol_and_taker_side() {
             symbol: "BTC/USD".into(),
             last_trade_id: 20
         }
+    );
+}
+
+#[test]
+fn coinbase_subscriptions_frame_lists_the_matched_products() {
+    let frame = r#"{"type":"subscriptions","channels":[{"name":"heartbeat","product_ids":["BTC-USD"],"account_ids":null},{"name":"matches","product_ids":["BTC-USD","ETH-USD"],"account_ids":null}]}"#;
+    assert_eq!(
+        Coinbase.parse(frame).unwrap(),
+        Message::Subscribed(vec!["BTC/USD".into(), "ETH/USD".into()])
     );
 }
 

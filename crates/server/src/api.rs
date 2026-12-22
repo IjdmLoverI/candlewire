@@ -1,7 +1,7 @@
 //! The HTTP API, the live WebSocket and the static page.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,48 @@ pub struct AppState {
     pub status: Arc<Status>,
     pub ws_slots: Arc<Semaphore>,
     pub limiter: Arc<IpLimiter>,
+    /// Proxies whose `X-Forwarded-For` is believed. Empty means nobody: the peer address is used.
+    pub trusted_proxies: Arc<Vec<IpAddr>>,
+    /// How many live sockets one address may hold.
+    pub ws_per_ip: usize,
+    pub ws_ips: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// The address of the caller. `X-Forwarded-For` counts only when the direct peer is a trusted proxy,
+/// and then the last address in it that is not itself a trusted proxy is used (earlier ones are written by the client).
+pub fn client_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[IpAddr]) -> IpAddr {
+    if !trusted.contains(&peer) {
+        return peer;
+    }
+    let Some(list) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) else {
+        return peer;
+    };
+    list.split(',')
+        .rev()
+        .filter_map(|p| p.trim().parse::<IpAddr>().ok())
+        .find(|ip| !trusted.contains(ip))
+        .unwrap_or(peer)
+}
+
+/// Counts a socket for its address and gives the place back when dropped.
+struct WsIpGuard {
+    ips: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for WsIpGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .ips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
 }
 
 pub const MAX_WS_CLIENTS: usize = 200;
@@ -163,6 +205,7 @@ pub fn router(state: AppState) -> Router {
                 )
             }),
         )
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/healthz", get(healthz))
         .route(
             "/metrics",
@@ -215,9 +258,32 @@ async fn healthz(State(st): State<AppState>) -> Response {
         .execute(st.store.pool())
         .await
         .is_ok();
-    let body = serde_json::json!({ "ok": database, "database": database, "sources": st.status.snapshot(), "version": env!("CARGO_PKG_VERSION") });
+    let sources = st.status.snapshot();
+    let mut problems: Vec<String> = Vec::new();
+    if !database {
+        problems.push("the database does not answer".into());
+    }
+    // A feed that delivers trades but none is used (every one refused) is not healthy, whatever its socket says.
+    for (name, info) in &sources {
+        if info.refused_since_used >= 20 {
+            problems.push(format!(
+                "{name}: {} trades in a row were refused, none used (check the host clock)",
+                info.refused_since_used
+            ));
+        }
+    }
+    let beat = st.status.engine_beat_ms();
+    let beat_age = if beat > 0 { now_ms() - beat } else { 0 };
+    if beat > 0 && beat_age > 10_000 {
+        problems.push(format!(
+            "the engine has not reported for {} s",
+            beat_age / 1000
+        ));
+    }
+    let ok = problems.is_empty();
+    let body = serde_json::json!({ "ok": ok, "database": database, "problems": problems, "engine_beat_age_ms": beat_age, "sources": sources, "version": env!("CARGO_PKG_VERSION") });
     (
-        if database {
+        if ok {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
@@ -334,7 +400,7 @@ async fn create_alert(
     Json(body): Json<NewAlert>,
 ) -> Result<(StatusCode, Json<Alert>), ApiError> {
     let client = client_id(&headers)?;
-    let ip = forwarded_ip(&headers).unwrap_or_else(|| addr.ip().to_string());
+    let ip = client_ip(&headers, addr.ip(), &st.trusted_proxies).to_string();
     if !st.limiter.allow(&ip, 10, Duration::from_secs(60)) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -356,13 +422,6 @@ async fn create_alert(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(alert)))
-}
-
-/// The first address a reverse proxy reports, if any.
-fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
-    let v = headers.get("x-forwarded-for")?.to_str().ok()?;
-    let first = v.split(',').next()?.trim();
-    (!first.is_empty() && first.len() <= 45).then(|| first.to_owned())
 }
 
 async fn list_alerts(
@@ -406,6 +465,8 @@ struct WsQuery {
 
 async fn ws_upgrade(
     State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -413,6 +474,25 @@ async fn ws_upgrade(
     if !known(&st, &q.exchange, &q.symbol) {
         return Err(bad("unknown exchange or symbol"));
     }
+    let ip = client_ip(&headers, addr.ip(), &st.trusted_proxies);
+    let ip_guard = {
+        let mut map = st
+            .ws_ips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = map.entry(ip).or_insert(0);
+        if *n >= st.ws_per_ip {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many live connections from this address".into(),
+            ));
+        }
+        *n += 1;
+        WsIpGuard {
+            ips: st.ws_ips.clone(),
+            ip,
+        }
+    };
     let permit = st.ws_slots.clone().try_acquire_owned().map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -420,26 +500,53 @@ async fn ws_upgrade(
         )
     })?;
     let rx = st.live.subscribe();
-    Ok(
-        ws.on_upgrade(move |socket| {
-            client_loop(socket, rx, q.exchange, q.symbol, interval, permit)
-        }),
-    )
+    let status = st.status.clone();
+    // The server never needs anything from the browser, so no message may be bigger than a ping.
+    Ok(ws
+        .max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |socket| {
+            client_loop(
+                socket, rx, status, q.exchange, q.symbol, interval, permit, ip_guard,
+            )
+        }))
 }
 
-/// Sends the matching live candles to one browser.
+/// The state of one exchange feed, as the page needs it: is the feed connected, how old is the last trade.
+fn status_message(status: &Status, exchange: &str) -> String {
+    let info = status.snapshot().remove(exchange).unwrap_or_default();
+    serde_json::json!({
+        "type": "status",
+        "connected": info.connected,
+        "last_trade_ms": info.last_trade_ms,
+        "last_used_ms": info.last_used_ms,
+        "refused_since_used": info.refused_since_used,
+        "error": info.error,
+        "subscribed": info.subscribed,
+        "last_change_ms": info.last_change_ms,
+        "now_ms": now_ms(),
+    })
+    .to_string()
+}
+
+/// Sends the matching live candles to one browser, and the state of the feed every two seconds.
 ///
 /// The channel is a fixed-size ring shared by everyone, so a slow browser costs no memory: when it falls
 /// behind it loses the oldest candles and is told how many (`lagged`). A write that blocks for 5 seconds
-/// closes the connection. Other browsers are never waiting for this one.
+/// closes the connection. Other browsers are never waiting for this one. Anything the browser sends
+/// other than a ping or a close ends the connection.
+#[allow(clippy::too_many_arguments)]
 async fn client_loop(
     mut socket: WebSocket,
     mut rx: broadcast::Receiver<ExCandle>,
+    status: Arc<Status>,
     exchange: String,
     symbol: String,
     interval: Interval,
     _permit: OwnedSemaphorePermit,
+    _ip_guard: WsIpGuard,
 ) {
+    let mut status_tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
             received = rx.recv() => {
@@ -463,25 +570,37 @@ async fn client_loop(
                     }
                 }
             }
+            _ = status_tick.tick() => {
+                let text = status_message(&status, &exchange);
+                if !matches!(timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
+                    metrics::get().ws_closed_slow.inc();
+                    break;
+                }
+            }
             incoming = socket.recv() => match incoming {
-                None | Some(Err(_) | Ok(Message::Close(_))) => break,
-                Some(Ok(_)) => {}
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => break,
             },
         }
     }
 }
 
-/// Feeds alert checks from the live stream: the close of each 1-second candle is the latest price.
+/// Feeds alert checks from the live stream: every 1-second candle that is still open (a candle sent
+/// again when it closes is old news and is skipped). Also forgets week-old alerts once a minute.
 pub async fn run_alert_checks(
     alerts: Arc<AlertService>,
     mut rx: broadcast::Receiver<ExCandle>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    let mut minute = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
+            _ = minute.tick() => alerts.expire(now_ms()),
             received = rx.recv() => match received {
-                Ok(c) if c.candle.interval == Interval::Second => alerts.on_price(&c.exchange, &c.candle.symbol, c.candle.close).await,
+                Ok(c) if c.candle.interval == Interval::Second && !c.closed => {
+                    alerts.on_candle(&c.exchange, &c.candle.symbol, c.candle.open_ms, c.candle.high, c.candle.low, c.candle.close).await;
+                }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return,
             },

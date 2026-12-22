@@ -39,5 +39,7 @@ CREATE TABLE builder_state (
 -- When each feed was last known to be alive, so a restart can tell how long the data stopped.
 CREATE TABLE feed_state (
     exchange text   PRIMARY KEY,
-    alive_ms bigint NOT NULL
+    alive_ms bigint NOT NULL,
+    -- true after a clean stop; false while running, so a start after a crash can tell
+    clean    boolean NOT NULL DEFAULT false
 );

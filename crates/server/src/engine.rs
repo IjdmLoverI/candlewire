@@ -70,6 +70,8 @@ pub struct Batch {
     pub alive: Vec<(String, i64)>,
     /// Candles that lost a late trade.
     pub incomplete: Vec<CandleKey>,
+    /// True only for the last batch of a clean stop. A start that finds no clean stop knows it was a crash.
+    pub clean_stop: bool,
 }
 
 impl Batch {
@@ -147,6 +149,7 @@ impl Batch {
             .collect();
         let alive: HashMap<String, i64> = self.alive.drain(..).chain(newer.alive).collect();
         self.alive = alive.into_iter().collect();
+        self.clean_stop = newer.clean_stop;
         let marks: HashSet<CandleKey> = self.incomplete.drain(..).chain(newer.incomplete).collect();
         self.incomplete = marks.into_iter().collect();
     }
@@ -212,8 +215,10 @@ impl Default for EngineConfig {
     }
 }
 
-/// Estimates how far the host clock is ahead of the exchange clock: the smallest recent
-/// (arrival time - trade time). Repeated old trades give large values and are ignored by the minimum.
+/// Estimates how far the host clock is ahead of the exchange clock: the median of the last
+/// (arrival time - trade time) of trades that were new and read outside the settling window after a
+/// connect. A median is not moved by one odd trade. Used only to close quiet candles on time and to
+/// pull a saved clock back; it never decides whether a trade is refused.
 #[derive(Debug, Default)]
 struct Offset {
     samples: VecDeque<i64>,
@@ -223,14 +228,19 @@ impl Offset {
     fn sample(&mut self, latency_ms: i64, max_future_ms: i64) {
         if (-max_future_ms..=600_000).contains(&latency_ms) {
             self.samples.push_back(latency_ms);
-            if self.samples.len() > 30 {
+            if self.samples.len() > 31 {
                 self.samples.pop_front();
             }
         }
     }
 
     fn get(&self) -> Option<i64> {
-        self.samples.iter().min().copied()
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let mut sorted: Vec<i64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        Some(sorted[sorted.len() / 2])
     }
 }
 
@@ -306,10 +316,19 @@ impl Engine {
 
     /// Call once at start with the saved "last alive" times. If a feed was away for longer than the
     /// lateness allowance, an outage starts now for all its symbols and lasts until the feed answers again.
-    pub fn resume(&mut self, alive: HashMap<String, i64>, now_ms: i64) {
+    pub fn resume(&mut self, alive: HashMap<String, (i64, bool)>, now_ms: i64) {
         let threshold = self.cfg.builder.lateness_ms;
-        for (exchange, at) in &alive {
-            if now_ms - at > threshold {
+        for (exchange, (at, clean)) in &alive {
+            // After a crash there is always a gap, however fast the restart was: up to a second of
+            // trades after the last write is gone. After a clean stop only a long stop is a gap.
+            let reason = if !clean {
+                Some("restart after a crash")
+            } else if now_ms - at > threshold {
+                Some("restart")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
                 let symbols: Vec<String> = self
                     .restored
                     .keys()
@@ -317,12 +336,12 @@ impl Engine {
                     .map(|(_, s)| s.clone())
                     .collect();
                 for symbol in symbols {
-                    self.begin_gap(exchange, &symbol, *at, "restart");
+                    self.begin_gap(exchange, &symbol, *at, reason);
                 }
             }
             self.links.entry(exchange.clone()).or_default().connected = false;
         }
-        self.alive = alive;
+        self.alive = alive.into_iter().map(|(e, (t, _))| (e, t)).collect();
     }
 
     fn begin_gap(&mut self, exchange: &str, symbol: &str, from_ms: i64, reason: &str) {
@@ -341,23 +360,19 @@ impl Engine {
         });
     }
 
-    fn end_gaps(&mut self, exchange: &str, at_ms: i64) {
-        let keys: Vec<SeriesKey> = self
+    /// Ends the outage of one symbol: its subscription was acknowledged, or a trade arrived.
+    fn end_gap(&mut self, exchange: &str, symbol: &str, at_ms: i64) {
+        if let Some((from_ms, reason)) = self
             .open_gaps
-            .keys()
-            .filter(|(e, _)| e == exchange)
-            .cloned()
-            .collect();
-        for key in keys {
-            if let Some((from_ms, reason)) = self.open_gaps.remove(&key) {
-                self.gaps.push(GapRow {
-                    exchange: key.0,
-                    symbol: key.1,
-                    from_ms,
-                    to_ms: at_ms.max(from_ms),
-                    reason,
-                });
-            }
+            .remove(&(exchange.to_owned(), symbol.to_owned()))
+        {
+            self.gaps.push(GapRow {
+                exchange: exchange.to_owned(),
+                symbol: symbol.to_owned(),
+                from_ms,
+                to_ms: at_ms.max(from_ms),
+                reason,
+            });
         }
     }
 
@@ -422,6 +437,7 @@ impl Engine {
                 if let Some(status) = &self.status {
                     status.subscribed(&exchange, &symbol);
                 }
+                self.end_gap(&exchange, &symbol, wall_ms);
             }
             FeedEvent::SourceError { exchange, text } => {
                 metrics::get().source_errors.inc();
@@ -470,29 +486,48 @@ impl Engine {
                 link.connected = true;
                 link.settle_until_ms = wall_ms + self.cfg.settle_ms;
                 self.alive.insert(exchange.clone(), wall_ms);
-                self.end_gaps(&exchange, at_ms);
+                if let Some(status) = &self.status {
+                    status.clear_error(&exchange);
+                }
             }
         }
     }
 
     fn on_trade(&mut self, exchange: String, trade: candlewire_core::Trade, wall_ms: i64) {
         let max_future = self.cfg.max_future_ms;
-        let estimate = self.exchange_now(&exchange, wall_ms);
-        if trade.ts_ms > estimate + max_future {
+        // Refused only against the host clock. A trade ahead of it is a wrong stamp or a wrong clock.
+        if trade.ts_ms > wall_ms + max_future {
             metrics::get().rejected_future.inc();
-            warn!(%exchange, symbol = %trade.symbol, ahead_ms = trade.ts_ms - estimate, "trade stamped in the future, refused (is the host clock right?)");
+            if let Some(status) = &self.status {
+                status.refused(&exchange);
+            }
+            warn!(%exchange, symbol = %trade.symbol, ahead_ms = trade.ts_ms - wall_ms, "trade stamped in the future, refused (is the host clock right?)");
             return;
         }
-        self.offsets
-            .entry(exchange.clone())
-            .or_default()
-            .sample(wall_ms - trade.ts_ms, max_future);
         if let Some(status) = &self.status {
             status.trade(&exchange, trade.ts_ms);
         }
         let symbol = trade.symbol.clone();
         let outcome = self.builder(&exchange, &symbol, wall_ms).on_trade(&trade);
         let m = metrics::get();
+        if outcome.rejected.is_none() {
+            self.end_gap(&exchange, &symbol, wall_ms);
+            if let Some(status) = &self.status {
+                status.used(&exchange, wall_ms);
+            }
+            // Sample the clock offset only from new trades read in normal running, not from the
+            // trades an exchange repeats right after a connect.
+            let settling = self
+                .links
+                .get(&exchange)
+                .is_some_and(|l| wall_ms < l.settle_until_ms);
+            if !settling {
+                self.offsets
+                    .entry(exchange.clone())
+                    .or_default()
+                    .sample(wall_ms - trade.ts_ms, max_future);
+            }
+        }
         self.window.1 += 1;
         match outcome.rejected {
             None => m.trades.inc(),
@@ -549,6 +584,9 @@ impl Engine {
 
     /// Once a second: extends open outages, records that connected feeds are alive, watches the late share.
     pub fn housekeeping(&mut self, wall_ms: i64) {
+        if let Some(status) = &self.status {
+            status.beat(wall_ms);
+        }
         for ((exchange, symbol), (from_ms, reason)) in &self.open_gaps {
             self.gaps.push(GapRow {
                 exchange: exchange.clone(),
@@ -591,6 +629,7 @@ impl Engine {
             states,
             alive: self.alive.iter().map(|(e, t)| (e.clone(), *t)).collect(),
             incomplete: self.incomplete.drain().collect(),
+            clean_stop: false,
         }
     }
 
@@ -608,7 +647,9 @@ impl Engine {
                     .or_insert(ExCandle::new(exchange.clone(), c, false));
             }
         }
-        self.take_batch()
+        let mut batch = self.take_batch();
+        batch.clean_stop = true;
+        batch
     }
 }
 

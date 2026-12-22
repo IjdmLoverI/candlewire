@@ -20,8 +20,8 @@ pub enum Message {
     Trades(Vec<Trade>),
     /// A status frame or other frame that shows the connection is alive.
     Alive,
-    /// The exchange accepted the subscription for this symbol.
-    Subscribed(String),
+    /// The exchange accepted the subscription for these symbols.
+    Subscribed(Vec<String>),
     /// A heartbeat that carries the last trade id of a symbol, so missed trades can be seen.
     Heartbeat { symbol: String, last_trade_id: u64 },
 }
@@ -133,7 +133,7 @@ impl Exchange for Kraken {
         }
         if frame.method == Some("subscribe") {
             return Ok(match frame.result.and_then(|r| r.symbol) {
-                Some(symbol) => Message::Subscribed(symbol),
+                Some(symbol) => Message::Subscribed(vec![symbol]),
                 None => Message::Alive,
             });
         }
@@ -166,6 +166,13 @@ impl Exchange for Kraken {
 pub struct Coinbase;
 
 #[derive(Deserialize)]
+struct CoinbaseChannel {
+    name: String,
+    #[serde(default)]
+    product_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct CoinbaseFrame<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
@@ -173,6 +180,7 @@ struct CoinbaseFrame<'a> {
     reason: Option<String>,
     trade_id: Option<u64>,
     last_trade_id: Option<u64>,
+    channels: Option<Vec<CoinbaseChannel>>,
     time: Option<&'a str>,
     product_id: Option<&'a str>,
     #[serde(borrow)]
@@ -228,7 +236,21 @@ impl Exchange for Coinbase {
                     }),
                 }]))
             }
-            "subscriptions" => Ok(Message::Alive),
+            "subscriptions" => {
+                let symbols: Vec<String> = f
+                    .channels
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.name == "matches")
+                    .flat_map(|c| c.product_ids)
+                    .map(|p| p.replace('-', "/"))
+                    .collect();
+                Ok(if symbols.is_empty() {
+                    Message::Alive
+                } else {
+                    Message::Subscribed(symbols)
+                })
+            }
             "heartbeat" => Ok(match (f.product_id, f.last_trade_id) {
                 (Some(product), Some(last_trade_id)) => Message::Heartbeat {
                     symbol: product.replace('-', "/"),

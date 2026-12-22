@@ -30,9 +30,14 @@ struct App {
     live: broadcast::Sender<ExCandle>,
     alerts: Arc<AlertService>,
     http: reqwest::Client,
+    status: Arc<Status>,
 }
 
 async fn app(exchange: &str) -> App {
+    app_with(exchange, 10).await
+}
+
+async fn app_with(exchange: &str, ws_per_ip: usize) -> App {
     let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL to run the database tests");
     let store = Store::connect(&url).await.unwrap();
     store.migrate().await.unwrap();
@@ -42,6 +47,7 @@ async fn app(exchange: &str) -> App {
             .unwrap(),
     );
     let (live, _) = broadcast::channel(4096);
+    let status = Arc::new(Status::default());
     let state = AppState {
         store: Arc::new(store.clone()),
         live: live.clone(),
@@ -51,9 +57,12 @@ async fn app(exchange: &str) -> App {
             source: "replay",
         }]),
         alerts: alerts.clone(),
-        status: Arc::new(Status::default()),
+        status: status.clone(),
         ws_slots: Arc::new(Semaphore::new(MAX_WS_CLIENTS)),
         limiter: Arc::new(IpLimiter::default()),
+        trusted_proxies: Arc::new(Vec::new()),
+        ws_per_ip,
+        ws_ips: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -68,6 +77,7 @@ async fn app(exchange: &str) -> App {
         live,
         alerts,
         http: reqwest::Client::new(),
+        status,
     }
 }
 
@@ -311,12 +321,57 @@ async fn alerts_belong_to_one_browser_fire_once_and_land_in_the_outbox() {
     );
 
     // Fire: a price of 100.4 does nothing to "above 100.5"; 100.6 fires it once; a second 100.6 does not repeat.
-    a.alerts.on_price(ex, "BTC/USD", dec!(100.4)).await;
+    let next_second = candlewire_server::now_ms() + 2_000;
+    a.alerts
+        .on_candle(
+            ex,
+            "BTC/USD",
+            next_second,
+            dec!(100.4),
+            dec!(100.0),
+            dec!(100.4),
+        )
+        .await;
     assert!(outbox(&a, &me).await.is_empty());
-    a.alerts.on_price(ex, "BTC/USD", dec!(100.6)).await;
-    a.alerts.on_price(ex, "BTC/USD", dec!(100.7)).await;
+    a.alerts
+        .on_candle(
+            ex,
+            "BTC/USD",
+            next_second,
+            dec!(100.6),
+            dec!(100.0),
+            dec!(100.4),
+        )
+        .await; // a spike: the high crossed, the close did not
+    a.alerts
+        .on_candle(
+            ex,
+            "BTC/USD",
+            next_second + 1_000,
+            dec!(100.7),
+            dec!(100.7),
+            dec!(100.7),
+        )
+        .await;
+    // A candle from before the alert was made cannot fire it.
+    let fresh = post(
+        &me,
+        json!({"exchange": ex, "symbol": "BTC/USD", "direction": "above", "price": "50"}),
+    )
+    .await;
+    assert_eq!(fresh.status(), 201);
+    a.alerts
+        .on_candle(
+            ex,
+            "BTC/USD",
+            candlewire_server::now_ms() - 5_000,
+            dec!(100),
+            dec!(100),
+            dec!(100),
+        )
+        .await;
     let box_: Vec<Value> = outbox(&a, &me).await;
-    assert_eq!(box_.len(), 1);
+    assert_eq!(box_.len(), 1, "the old candle did not fire the new alert");
     assert!(box_[0]["text"].as_str().unwrap().contains("above 100.5"));
     assert!(
         box_[0]["text"].as_str().unwrap().contains("replay"),
@@ -475,5 +530,183 @@ async fn a_slow_browser_does_not_slow_the_others_and_costs_no_extra_memory() {
     assert!(
         m.ws_lagged.get() > lagged_before || m.ws_closed_slow.get() > 0,
         "the stalled browser was neither told nor closed"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn healthz_turns_bad_when_a_feed_delivers_trades_but_none_is_used() {
+    let a = app("t_api_health").await;
+    let ok = a
+        .http
+        .get(format!("{}/healthz", a.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    for _ in 0..25 {
+        a.status.refused("kraken");
+    }
+    let bad = a
+        .http
+        .get(format!("{}/healthz", a.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 503);
+    let body: Value = bad.json().await.unwrap();
+    assert!(body["problems"][0].as_str().unwrap().contains("refused"));
+    a.status.used("kraken", candlewire_server::now_ms());
+    assert_eq!(
+        a.http
+            .get(format!("{}/healthz", a.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // A stale engine heartbeat is a problem too.
+    a.status.beat(candlewire_server::now_ms() - 60_000);
+    assert_eq!(
+        a.http
+            .get(format!("{}/healthz", a.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_websocket_tells_the_page_about_the_feed() {
+    let a = app("t_ws").await;
+    a.status.connected("t_ws", candlewire_server::now_ms());
+    a.status.trade("t_ws", candlewire_server::now_ms() - 3_000);
+    a.status
+        .error("t_ws", "Currency pair not supported XXX/USD");
+    let mut sock = ws(&a, "t_ws", "1s").await;
+    let msg = tokio::time::timeout(Duration::from_secs(5), sock.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(v["type"], "status");
+    assert_eq!(v["connected"], true);
+    assert!(v["last_trade_ms"].is_i64());
+    assert!(v["error"].as_str().unwrap().contains("not supported"));
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_big_message_from_a_browser_closes_its_socket_and_costs_nothing() {
+    use futures_util::SinkExt;
+    let a = app("t_ws").await;
+    let mut sock = ws(&a, "t_ws", "1s").await;
+    // 100 KB is far over the 1 KB limit. The server closes the socket instead of buffering it.
+    let big = "x".repeat(100_000);
+    let _ = sock
+        .send(tokio_tungstenite::tungstenite::Message::text(big))
+        .await;
+    let mut closed = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_secs(3), sock.next()).await {
+            Ok(None | Some(Err(_))) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(Ok(m))) if m.is_close() => {
+                closed = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(closed, "the socket was not closed");
+    // Any data message at all, even a small one, ends the connection.
+    let mut small = ws(&a, "t_ws", "1s").await;
+    let _ = small
+        .send(tokio_tungstenite::tungstenite::Message::text("hi"))
+        .await;
+    let mut closed = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_secs(3), small.next()).await {
+            Ok(None | Some(Err(_))) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(Ok(m))) if m.is_close() => {
+                closed = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(closed);
+    // The server still answers.
+    assert_eq!(
+        a.http
+            .get(format!("{}/healthz", a.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn one_address_cannot_hold_more_sockets_than_its_limit() {
+    let a = app_with("t_ws", 3).await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(ws(&a, "t_ws", "1s").await);
+    }
+    let url = format!(
+        "ws://{}/ws?exchange=t_ws&symbol=BTC%2FUSD&interval=1s",
+        a.addr
+    );
+    assert!(
+        tokio_tungstenite::connect_async(url.clone()).await.is_err(),
+        "the fourth socket is refused"
+    );
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        tokio_tungstenite::connect_async(url).await.is_ok(),
+        "a place was given back when a socket closed"
+    );
+}
+
+#[test]
+fn x_forwarded_for_counts_only_from_a_trusted_proxy_and_the_last_hop_wins() {
+    use axum::http::HeaderMap;
+    use std::net::IpAddr;
+    let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+    let mut h = HeaderMap::new();
+    h.insert(
+        "x-forwarded-for",
+        "6.6.6.6, 203.0.113.9, 10.0.0.2".parse().unwrap(),
+    );
+    // Nobody is trusted: the client cannot choose its address.
+    assert_eq!(
+        api::client_ip(&h, ip("198.51.100.1"), &[]),
+        ip("198.51.100.1")
+    );
+    // A request not from the proxy is not believed either.
+    assert_eq!(
+        api::client_ip(&h, ip("198.51.100.1"), &[ip("10.0.0.2")]),
+        ip("198.51.100.1")
+    );
+    // From the proxy: the last address that is not a proxy (the first, 6.6.6.6, was written by the client).
+    assert_eq!(
+        api::client_ip(&h, ip("10.0.0.2"), &[ip("10.0.0.2")]),
+        ip("203.0.113.9")
     );
 }

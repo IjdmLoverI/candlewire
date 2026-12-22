@@ -6,7 +6,7 @@
 //! request is pinned to the checked address, with no redirects.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rust_decimal::Decimal;
@@ -192,6 +192,10 @@ pub struct AlertService {
     store: Store,
     active: Mutex<Vec<Alert>>,
     delivery: Delivery,
+    /// Creating is one at a time, so the per-browser and total limits cannot be passed by a race.
+    create_lock: tokio::sync::Mutex<()>,
+    /// At most this many deliveries (Telegram, webhook) run at once.
+    delivery_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AlertService {
@@ -226,6 +230,8 @@ impl AlertService {
             store,
             active: Mutex::new(active),
             delivery,
+            create_lock: tokio::sync::Mutex::new(()),
+            delivery_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         })
     }
 
@@ -290,16 +296,17 @@ impl AlertService {
             created_ms: now_ms(),
             fired_ms: None,
         };
+        let _one_at_a_time = self.create_lock.lock().await;
         {
-            let mut active = self.active();
+            let active = self.active();
             if active.iter().filter(|a| a.client == client).count() >= MAX_PER_CLIENT {
                 return Err(AlertError::TooManyForClient(MAX_PER_CLIENT));
             }
             if active.len() >= MAX_ACTIVE {
                 return Err(AlertError::Full);
             }
-            active.push(alert.clone());
         }
+        // Saved first, then made active: an alert that fires can always be found in the table.
         let saved = sqlx::query("INSERT INTO alerts (id, client, exchange, symbol, direction, price, target, created_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&alert.id)
             .bind(&alert.client)
@@ -312,9 +319,9 @@ impl AlertService {
             .execute(self.store.pool())
             .await;
         if saved.is_err() {
-            self.active().retain(|a| a.id != alert.id);
             return Err(AlertError::Storage);
         }
+        self.active().push(alert.clone());
         Ok(alert)
     }
 
@@ -373,15 +380,38 @@ impl AlertService {
             .collect()
     }
 
-    /// Called with the latest price of a series. Fires every alert it crosses, once.
-    pub async fn on_price(&self, exchange: &str, symbol: &str, price: Decimal) {
+    /// Forgets unfired alerts older than a week (the table drops them too), so they do not count for ever.
+    pub fn expire(&self, now_ms: i64) {
+        self.active()
+            .retain(|a| now_ms - a.created_ms < 7 * 86_400_000);
+    }
+
+    /// Called with each live 1-second candle. An alert fires when the candle's high (for "above") or
+    /// low (for "below") crosses its price, so a spike between two checks is not missed. Only candles that
+    /// start after the alert was made count, so an old high cannot fire a new alert.
+    pub async fn on_candle(
+        self: &Arc<Self>,
+        exchange: &str,
+        symbol: &str,
+        open_ms: i64,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+    ) {
         let fired: Vec<Alert> = {
             let mut active = self.active();
             let mut hit = Vec::new();
             active.retain(|a| {
+                let after_creation = open_ms >= a.created_ms.div_euclid(1000) * 1000 + 1000;
+                let extreme = if a.direction == Direction::Above {
+                    high
+                } else {
+                    low
+                };
                 if a.exchange == exchange
                     && a.symbol == symbol
-                    && crossed(a.direction, a.price, price)
+                    && after_creation
+                    && crossed(a.direction, a.price, extreme)
                 {
                     hit.push(a.clone());
                     false
@@ -392,11 +422,15 @@ impl AlertService {
             hit
         };
         for alert in fired {
-            self.fire(alert, price).await;
+            self.fire(alert, close).await;
         }
     }
 
-    async fn fire(&self, alert: Alert, price: Decimal) {
+    /// Marks the alert fired and writes its outbox line in one transaction; only then is it delivered,
+    /// from a task of its own, so a slow webhook never holds up the price loop. Delivery happens at most
+    /// once: if the process stops between the commit and the send, the message is not sent again.
+    /// If the database is away, the alert goes back to the active list and fires on a later candle.
+    async fn fire(self: &Arc<Self>, alert: Alert, price: Decimal) {
         let now = now_ms();
         let word = if alert.direction == Direction::Above {
             "above"
@@ -414,44 +448,60 @@ impl AlertService {
         if alert.exchange == crate::replay::EXCHANGE {
             text.push_str(" [replay data, not a real price]");
         }
-        let note = match &alert.target {
-            Target::Outbox => None,
-            Target::Telegram { chat_id } => Some(match self.send_telegram(chat_id, &text).await {
-                Ok(()) => "sent to Telegram".to_owned(),
-                Err(e) => format!("Telegram failed: {e}"),
-            }),
-            Target::Webhook { url } => Some(
-                match self.send_webhook(url, &alert, &text, price, now).await {
-                    Ok(()) => "sent to the webhook".to_owned(),
-                    Err(e) => format!("webhook failed: {e}"),
-                },
-            ),
-        };
-        if let Some(note) = note {
-            text.push_str(" - ");
-            text.push_str(&note);
-        }
-        info!(alert = %alert.id, "alert fired");
-        let saved = async {
-            sqlx::query("UPDATE alerts SET fired_ms = $2 WHERE id = $1")
+        let saved: Result<Option<i64>, sqlx::Error> = async {
+            let mut tx = self.store.pool().begin().await?;
+            let done = sqlx::query("UPDATE alerts SET fired_ms = $2 WHERE id = $1 AND fired_ms IS NULL").bind(&alert.id).bind(now).execute(&mut *tx).await?;
+            if done.rows_affected() == 0 {
+                return Ok(None); // deleted by its owner, or already fired
+            }
+            let id: i64 = sqlx::query_scalar("INSERT INTO outbox (client, alert_id, text, created_ms) VALUES ($1,$2,$3,$4) RETURNING id")
+                .bind(&alert.client)
                 .bind(&alert.id)
+                .bind(&text)
                 .bind(now)
-                .execute(self.store.pool())
+                .fetch_one(&mut *tx)
                 .await?;
-            sqlx::query(
-                "INSERT INTO outbox (client, alert_id, text, created_ms) VALUES ($1,$2,$3,$4)",
-            )
-            .bind(&alert.client)
-            .bind(&alert.id)
-            .bind(&text)
-            .bind(now)
-            .execute(self.store.pool())
-            .await?;
-            Ok::<(), sqlx::Error>(())
+            tx.commit().await?;
+            Ok(Some(id))
         }
         .await;
-        if let Err(e) = saved {
-            warn!(error = %e, "could not save a fired alert");
+        match saved {
+            Ok(Some(outbox_id)) => {
+                info!(alert = %alert.id, "alert fired");
+                if alert.target != Target::Outbox {
+                    let this = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let Ok(_slot) = this.delivery_slots.clone().acquire_owned().await else {
+                            return;
+                        };
+                        let note = match &alert.target {
+                            Target::Outbox => return,
+                            Target::Telegram { chat_id } => {
+                                match this.send_telegram(chat_id, &text).await {
+                                    Ok(()) => "sent to Telegram".to_owned(),
+                                    Err(e) => format!("Telegram failed: {e}"),
+                                }
+                            }
+                            Target::Webhook { url } => {
+                                match this.send_webhook(url, &alert, &text, price, now).await {
+                                    Ok(()) => "sent to the webhook".to_owned(),
+                                    Err(e) => format!("webhook failed: {e}"),
+                                }
+                            }
+                        };
+                        let _ = sqlx::query("UPDATE outbox SET text = text || $2 WHERE id = $1")
+                            .bind(outbox_id)
+                            .bind(format!(" - {note}"))
+                            .execute(this.store.pool())
+                            .await;
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(error = %e, alert = %alert.id, "could not save a fired alert, it will be tried again");
+                self.active().push(alert);
+            }
         }
     }
 

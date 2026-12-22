@@ -21,6 +21,10 @@ pub struct Config {
     pub exit_when_done: bool,
     pub allow_webhooks: bool,
     pub telegram_token: Option<String>,
+    /// Addresses of reverse proxies whose X-Forwarded-For is believed.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    /// Live sockets one address may hold.
+    pub ws_per_ip: usize,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -65,6 +69,11 @@ impl Config {
             exit_when_done: flag("CANDLEWIRE_EXIT_WHEN_DONE"),
             allow_webhooks: flag("CANDLEWIRE_ALLOW_WEBHOOKS"),
             telegram_token: var("CANDLEWIRE_TELEGRAM_TOKEN"),
+            trusted_proxies: list("CANDLEWIRE_TRUSTED_PROXY", "")
+                .iter()
+                .filter_map(|p| p.parse().ok())
+                .collect(),
+            ws_per_ip: number("CANDLEWIRE_WS_PER_IP", 20),
         }
     }
 }

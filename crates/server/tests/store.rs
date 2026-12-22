@@ -123,6 +123,13 @@ async fn history_paging_and_gaps() {
         },
         T0 + 20_000,
     );
+    e.on_event_at(
+        FeedEvent::Subscribed {
+            exchange: ex.into(),
+            symbol: "ETH/USD".into(),
+        },
+        T0 + 20_000,
+    );
     e.tick(T0 + 200_000);
     store.write_batch(&e.take_batch()).await.unwrap();
 
@@ -218,4 +225,77 @@ async fn a_restart_from_the_database_loses_and_doubles_nothing() {
             assert_eq!(g.candle, w.candle, "{interval:?} {}", w.candle.open_ms);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_late_trade_for_a_second_with_no_candle_is_kept_as_a_gap() {
+    let store = store().await;
+    let ex = "t_late_gap";
+    let mut e = Engine::new(BuilderConfig::default(), HashMap::new(), None);
+    let trade = |id: &str, ts: i64| candlewire_core::Trade {
+        symbol: "BTC/USD".into(),
+        id: id.into(),
+        ts_ms: ts,
+        price: rust_decimal::Decimal::ONE_HUNDRED,
+        qty: rust_decimal::Decimal::ONE,
+        side: None,
+    };
+    for (id, ts) in [("1", T0 + 100), ("2", T0 + 9_000), ("3", T0 + 4_000)] {
+        e.on_event_at(
+            FeedEvent::Trade {
+                exchange: ex.into(),
+                trade: trade(id, ts),
+            },
+            ts + 50,
+        );
+    }
+    let batch = e.take_batch();
+    assert_eq!(batch.incomplete.len(), 1, "the late trade was marked");
+    store.write_batch(&batch).await.unwrap();
+    let rows = store
+        .candles(ex, "BTC/USD", Interval::Second, None, 100)
+        .await
+        .unwrap();
+    assert!(
+        rows.iter().all(|c| c.candle.open_ms != T0 + 4_000),
+        "there is no candle for that second"
+    );
+    let gaps = store.gaps(ex, "BTC/USD", 0).await.unwrap();
+    assert!(
+        gaps.iter()
+            .any(|g| g.from_ms == T0 + 4_000 && g.to_ms == T0 + 5_000 && g.reason.contains("late")),
+        "a gap row says so: {gaps:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_clean_stop_is_remembered_and_a_running_process_is_not_clean() {
+    let store = store().await;
+    let ex = "t_clean_flag";
+    let mut e = Engine::new(BuilderConfig::default(), HashMap::new(), None);
+    e.on_event_at(
+        FeedEvent::Connected {
+            exchange: ex.into(),
+            at_ms: T0,
+        },
+        T0,
+    );
+    e.housekeeping(T0 + 1_000);
+    store.write_batch(&e.take_batch()).await.unwrap();
+    assert!(
+        !store.load_alive().await.unwrap()[ex].1,
+        "a normal flush is not a clean stop"
+    );
+    store.write_batch(&e.final_batch(T0 + 2_000)).await.unwrap();
+    assert!(
+        store.load_alive().await.unwrap()[ex].1,
+        "the last batch of a clean stop says so"
+    );
+    store.mark_running().await.unwrap();
+    assert!(
+        !store.load_alive().await.unwrap()[ex].1,
+        "after the next start it is not clean until it stops again"
+    );
 }

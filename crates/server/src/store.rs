@@ -124,18 +124,29 @@ impl Store {
             .await?;
         }
         for (exchange, symbol, interval, open_ms) in &batch.incomplete {
-            sqlx::query("UPDATE candles SET incomplete = true WHERE exchange = $1 AND symbol = $2 AND interval = $3 AND open_ms = $4")
+            let marked = sqlx::query("UPDATE candles SET incomplete = true WHERE exchange = $1 AND symbol = $2 AND interval = $3 AND open_ms = $4")
                 .bind(exchange)
                 .bind(symbol)
                 .bind(interval.as_str())
                 .bind(open_ms)
                 .execute(&mut *tx)
                 .await?;
+            if marked.rows_affected() == 0 {
+                // No trade had reached that second, so there is no candle to mark. The lost trade is a gap.
+                sqlx::query("INSERT INTO gaps (exchange, symbol, from_ms, to_ms, reason) VALUES ($1, $2, $3, $4, 'a late trade was lost') ON CONFLICT (exchange, symbol, from_ms) DO NOTHING")
+                    .bind(exchange)
+                    .bind(symbol)
+                    .bind(open_ms)
+                    .bind(open_ms + interval.millis())
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         for (exchange, alive_ms) in &batch.alive {
-            sqlx::query("INSERT INTO feed_state (exchange, alive_ms) VALUES ($1, $2) ON CONFLICT (exchange) DO UPDATE SET alive_ms = GREATEST(feed_state.alive_ms, EXCLUDED.alive_ms)")
+            sqlx::query("INSERT INTO feed_state (exchange, alive_ms, clean) VALUES ($1, $2, $3) ON CONFLICT (exchange) DO UPDATE SET alive_ms = GREATEST(feed_state.alive_ms, EXCLUDED.alive_ms), clean = EXCLUDED.clean")
                 .bind(exchange)
                 .bind(alive_ms)
+                .bind(batch.clean_stop)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -217,14 +228,27 @@ impl Store {
             .collect()
     }
 
-    /// When each feed was last known to be alive, from the last run.
-    pub async fn load_alive(&self) -> Result<HashMap<String, i64>, StoreError> {
-        let rows = sqlx::query("SELECT exchange, alive_ms FROM feed_state")
+    /// When each feed was last known to be alive, and whether the last run stopped cleanly.
+    pub async fn load_alive(&self) -> Result<HashMap<String, (i64, bool)>, StoreError> {
+        let rows = sqlx::query("SELECT exchange, alive_ms, clean FROM feed_state")
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
-            .map(|r| Ok((r.try_get("exchange")?, r.try_get("alive_ms")?)))
+            .map(|r| {
+                Ok((
+                    r.try_get("exchange")?,
+                    (r.try_get("alive_ms")?, r.try_get("clean")?),
+                ))
+            })
             .collect()
+    }
+
+    /// Says "running": until a clean stop writes true again, a start knows the last run did not end properly.
+    pub async fn mark_running(&self) -> Result<(), StoreError> {
+        sqlx::query("UPDATE feed_state SET clean = false")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn gaps(

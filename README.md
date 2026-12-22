@@ -8,7 +8,7 @@ It is my own portfolio project, not client work. **It only reads public prices. 
 
 ## Try it
 
-You need Docker. Nothing else, no keys, no internet.
+You need Docker. The first build downloads the base images, the Rust toolchain and the crates, so it needs the internet once. After that nothing else is needed: no keys, no internet.
 
 ```bash
 docker compose up
@@ -49,8 +49,8 @@ CI runs all of it, plus `cargo deny`, the Docker image, and browser tests agains
 - **Core:** unit and property tests, including "a restart at any point gives the same candles".
 - **Feeds:** frames from the docs, and a fake exchange that drops, goes silent and sends garbage.
 - **Engine:** gaps, clock handling, a stalled or failing database, a row the database refuses.
-- **Real binary, real PostgreSQL:** SIGTERM stops cleanly; SIGKILL in the middle of a feed plus a restart gives exactly the candles of an uninterrupted run.
-- **API:** paging, alert rules, a browser that stops reading, SSRF address checks.
+- **Real binary, real PostgreSQL:** SIGTERM stops cleanly; SIGKILL in the middle of a feed plus a restart gives exactly the candles of an uninterrupted run (every column, including `closed` and `incomplete`), when the exchange repeats its last 50 trades and fewer than 50 arrive between two writes.
+- **API:** paging, alert rules, a browser that stops reading, message and socket limits, `/healthz`, SSRF address checks.
 - **Page:** layout at 10 widths and 2 heights in both languages, axe accessibility, the alert flow.
 
 No test calls a real exchange.
@@ -71,7 +71,7 @@ These are small numbers on purpose: the project is small. They are not a claim a
 - Replay mode is generated data. Live mode depends on the exchanges' public feeds; both were checked by hand on 22 December 2026, and CI never calls them.
 - After a crash, trades from the last second are lost unless the exchange repeats them (Kraken repeats the last 50, Coinbase one). A gap row records it.
 - Coinbase cannot refill an outage. A heartbeat shows skipped trades, which are counted and marked.
-- A trade that arrives after its candle closed is dropped and the candle is marked `incomplete`.
+- A trade that arrives after its candle closed is dropped. The candle is marked `incomplete`; if no other trade reached that second, a short gap row is written instead.
 - The saved state keeps the last 1,000 trade ids per symbol; a much busier symbol would need a larger window.
 - Telegram and webhook delivery are written and checked for unsafe addresses, but not tested against real servers.
 - One server, one database. It is a demo, not a market data platform.

@@ -15,6 +15,8 @@
       remove: "Remove", fired: "fired", active: "waiting", webhook: "Webhook", telegram: "Telegram",
       webhookUrl: "Webhook address (https)", chatId: "Telegram chat id", error: "Something went wrong: {m}",
       goesAbove: "above", goesBelow: "below", last: "Last", candle: "Candle", close: "close", vol: "volume",
+      feedDown: "Feed down since {a}", feedError: "Exchange error: {m}", stale: "No trades for {n} s", ago: "{n} s ago", incompleteNote: "{n} candles are incomplete (a late trade was lost), shown in amber.",
+      refusedClock: "Trades are refused: check the host clock.", chartLoadFailed: "Could not load the history, trying again…",
     },
     uk: {
       skip: "Перейти до графіка", chartTitle: "Графік", market: "Ринок", interval: "Тривалість свічки",
@@ -30,6 +32,8 @@
       remove: "Видалити", fired: "спрацювало", active: "чекає", webhook: "Вебхук", telegram: "Telegram",
       webhookUrl: "Адреса вебхука (https)", chatId: "Ідентифікатор чату Telegram", error: "Щось пішло не так: {m}",
       goesAbove: "вище", goesBelow: "нижче", last: "Остання", candle: "Свічка", close: "закриття", vol: "обсяг",
+      feedDown: "Канал біржі не працює з {a}", feedError: "Помилка біржі: {m}", stale: "Немає угод {n} с", ago: "{n} с тому", incompleteNote: "Неповних свічок: {n} (пізню угоду втрачено), позначені бурштиновим.",
+      refusedClock: "Угоди відхиляються: перевірте годинник сервера.", chartLoadFailed: "Не вдалося завантажити історію, пробуємо ще…",
     },
   };
   const $ = (id) => document.getElementById(id);
@@ -60,12 +64,40 @@
     loadOutbox();
   }
 
+  // What the server says about the exchange feed (a "status" message every two seconds).
+  let feed = null;
+  let feedAt = 0;
+
+  function ageSeconds() {
+    if (!feed || feed.last_trade_ms == null) return null;
+    return Math.max(0, Math.round((feed.now_ms - feed.last_trade_ms + (Date.now() - feedAt)) / 1000));
+  }
+
+  /** "Live" means: our socket is open AND the exchange feed is connected AND trades are arriving. */
   function setStatus(s) {
     state = s;
     const el = $("status");
     const replayNow = current && current.source === "replay";
-    el.className = "badge " + (s === "live" ? "ok" : "bad");
-    el.textContent = s === "live" ? (replayNow ? t("replay") : t("live")) : t(s === "reconnecting" ? "reconnecting" : "connecting");
+    let text;
+    let good = false;
+    if (s !== "live") {
+      text = t(s === "reconnecting" ? "reconnecting" : "connecting");
+    } else if (!feed) {
+      text = t("connecting");
+    } else if (feed.error) {
+      text = t("feedError", { m: feed.error });
+    } else if (!feed.connected) {
+      text = t("feedDown", { a: fmtTime(feed.last_change_ms) });
+    } else if (feed.refused_since_used >= 20) {
+      text = t("refusedClock");
+    } else if ((ageSeconds() ?? 0) > 30) {
+      text = t("stale", { n: ageSeconds() });
+    } else {
+      text = replayNow ? t("replay") : t("live");
+      good = true;
+    }
+    el.className = "badge " + (good ? "ok" : "bad");
+    el.textContent = text;
   }
 
   async function api(path, opts) {
@@ -91,52 +123,128 @@
     series = chart.addSeries(LW.CandlestickSeries, { upColor: "#3fb68b", downColor: "#f0616d", wickUpColor: "#3fb68b", wickDownColor: "#f0616d", borderVisible: false });
   }
 
-  async function loadHistory() {
-    if (!current) return;
+  let selSeq = 0; // changes with every selection, so answers for an older one are ignored
+  let lastBarTime = 0;
+  let sinceOpen = []; // live bars that arrived while the history was loading
+
+  function barOf(c) {
+    const bar = toBar(c);
+    if (c.incomplete) Object.assign(bar, { color: "#f2cc60", borderColor: "#f2cc60", wickColor: "#f2cc60" });
+    return bar;
+  }
+
+  function applyBar(bar) {
+    if (bar.time < lastBarTime) return; // an older second: the chart cannot take it, and it is not news
+    try {
+      series.update(bar);
+      lastBarTime = bar.time;
+    } catch (e) {
+      /* the chart refused an out-of-order bar; ignore it */
+    }
+  }
+
+  async function loadHistory(seq) {
+    if (!current || seq !== selSeq) return;
     const q = new URLSearchParams({ exchange: current.exchange, symbol: current.symbol, interval, limit: "300" });
-    const page = await api("/api/candles?" + q);
-    series.setData(page.candles.map(toBar));
+    let page;
+    try {
+      page = await api("/api/candles?" + q);
+    } catch (e) {
+      if (seq !== selSeq) return;
+      $("note").textContent = t("chartLoadFailed");
+      setTimeout(() => loadHistory(seq), 3000);
+      return;
+    }
+    if (seq !== selSeq) return;
+    $("note").textContent = "";
+    series.setData(page.candles.map(barOf));
+    lastBarTime = page.candles.length ? Math.floor(page.candles[page.candles.length - 1].open_ms / 1000) : 0;
+    for (const bar of sinceOpen) applyBar(bar);
+    sinceOpen = [];
     chart.timeScale().fitContent();
     const gaps = page.gaps.slice(-3).map((g) => t("gapLine", { a: fmtTime(g.from_ms), b: fmtTime(g.to_ms), r: g.reason }));
-    $("gaps").textContent = page.candles.length === 0 ? t("noData") : gaps.join(" ");
+    const incomplete = page.candles.filter((c) => c.incomplete).length;
+    const lines = [];
+    if (page.candles.length === 0) lines.push(t("noData"));
+    lines.push(...gaps);
+    if (incomplete) lines.push(t("incompleteNote", { n: incomplete }));
+    $("gaps").textContent = lines.join(" ");
     const last = page.candles[page.candles.length - 1];
     if (last) showLast(last);
   }
 
   function showLast(c) {
     lastClose[current.symbol] = c.close;
-    $("last").textContent = `${t("last")} ${c.close} · ${t("vol")} ${c.volume}`;
+    const age = ageSeconds();
+    $("last").textContent = `${t("last")} ${c.close} · ${t("vol")} ${c.volume}` + (age !== null ? ` · ${t("ago", { n: age })}` : "");
   }
 
-  function connectWs() {
+  function closeWs() {
     clearTimeout(wsTimer);
-    if (ws) { ws.onclose = null; ws.close(); }
-    if (!current) return;
+    if (ws) {
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.close();
+      ws = null;
+    }
+  }
+
+  function connectWs(seq) {
+    closeWs();
+    if (!current || seq !== selSeq) return;
     setStatus(wsAttempt === 0 ? "connecting" : "reconnecting");
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const q = new URLSearchParams({ exchange: current.exchange, symbol: current.symbol, interval });
-    ws = new WebSocket(`${proto}//${location.host}/ws?${q}`);
-    ws.onopen = () => { wsAttempt = 0; setStatus("live"); };
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === "lagged") { $("gaps").textContent = t("lagged", { n: m.skipped }); loadHistory(); return; }
-      series.update(toBar(m));
-      showLast(m);
-      $("gaps").textContent = "";
+    const socket = new WebSocket(`${proto}//${location.host}/ws?${q}`);
+    ws = socket;
+    socket.onopen = () => {
+      wsAttempt = 0;
+      feed = null;
+      setStatus("live");
+      sinceOpen = [];
+      loadHistory(seq); // every (re)connect: whatever closed meanwhile is fetched again
     };
-    ws.onclose = () => {
+    socket.onmessage = (e) => {
+      if (seq !== selSeq) return;
+      const m = JSON.parse(e.data);
+      if (m.type === "status") {
+        feed = m;
+        feedAt = Date.now();
+        setStatus(state);
+        return;
+      }
+      if (m.type === "lagged") {
+        $("note").textContent = t("lagged", { n: m.skipped });
+        loadHistory(seq);
+        return;
+      }
+      if (m.closed) return; // the same candle again, final; the open version was already drawn
+      const bar = barOf(m);
+      sinceOpen.push(bar);
+      applyBar(bar);
+      showLast(m);
+    };
+    socket.onclose = () => {
+      if (seq !== selSeq) return;
       setStatus("reconnecting");
       wsAttempt += 1;
-      wsTimer = setTimeout(connectWs, Math.min(10000, 500 * 2 ** wsAttempt) * (0.5 + Math.random() / 2));
+      wsTimer = setTimeout(() => connectWs(seq), Math.min(10000, 500 * 2 ** wsAttempt) * (0.5 + Math.random() / 2));
     };
   }
 
-  async function select() {
+  function select() {
     const [exchange, symbol] = $("symbol").value.split("|");
+    selSeq += 1;
+    closeWs(); // the old socket goes first, so it cannot draw another market on this chart
     current = symbols.find((s) => s.exchange === exchange && s.symbol === symbol) || null;
     wsAttempt = 0;
-    await loadHistory();
-    connectWs();
+    feed = null;
+    lastBarTime = 0;
+    sinceOpen = [];
+    series.setData([]);
+    $("last").textContent = "";
+    $("gaps").textContent = "";
+    connectWs(selSeq); // the history is loaded when the socket opens
   }
 
   function renderTargetExtra() {
@@ -206,7 +314,7 @@
   });
   $("a-target").addEventListener("change", renderTargetExtra);
   $("symbol").addEventListener("change", select);
-  document.querySelectorAll("input[name=interval]").forEach((r) => r.addEventListener("change", () => { interval = r.value; if (r.checked) { loadHistory(); wsAttempt = 0; connectWs(); } }));
+  document.querySelectorAll("input[name=interval]").forEach((r) => r.addEventListener("change", () => { if (r.checked) { interval = r.value; select(); } }));
   $("lang").addEventListener("click", () => { lang = lang === "en" ? "uk" : "en"; localStorage.setItem("cw_lang", lang); applyLang(); });
 
   async function boot() {
@@ -220,7 +328,7 @@
     }
     setupTargets();
     applyLang();
-    await select();
+    select();
     setInterval(() => { loadOutbox(); loadAlerts(); }, 5000);
   }
   boot().catch((e) => { $("gaps").textContent = t("error", { m: e.message }); });

@@ -1,5 +1,21 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test as base, type Page } from "@playwright/test";
+
+/** Every test also fails on a page error or a console error (a CSP block, an uncaught exception). */
+const test = base.extend<{ pageProblems: string[] }>({
+  pageProblems: [
+    async ({ page }, use) => {
+      const problems: string[] = [];
+      page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => {
+        if (m.type() === "error") problems.push(`console: ${m.text()}`);
+      });
+      await use(problems);
+      expect(problems, "page errors and console errors").toEqual([]);
+    },
+    { auto: true },
+  ],
+});
 
 /** Things a reader notices: sideways scroll, content past the edge, clipped text, small scroll boxes. */
 async function layoutProblems(page: Page): Promise<string[]> {
@@ -26,9 +42,9 @@ async function layoutProblems(page: Page): Promise<string[]> {
   });
 }
 
-async function ready(page: Page) {
+async function ready(page: Page, status: RegExp = /Replay data|Live/) {
   await page.goto("/");
-  await expect(page.locator("#status")).toHaveText(/Replay data|Live/, { timeout: 20_000 });
+  await expect(page.locator("#status")).toHaveText(status, { timeout: 20_000 });
   await expect(page.locator("#last")).toContainText("Last", { timeout: 20_000 });
 }
 
@@ -120,4 +136,64 @@ test("screenshots at 390 and 1440 px", async ({ page }) => {
     await expect(page.locator("#outbox li").first()).toContainText("replay data", { timeout: 20_000 });
     await page.screenshot({ path: `shots/${width}.png`, fullPage: true });
   }
+});
+
+test("the TradingView logo is shown inside the chart, with a link", async ({ page }) => {
+  await ready(page);
+  const logo = page.locator("#tv-attr-logo");
+  await expect(logo).toBeVisible();
+  const [chart, box] = [await page.locator("#chart").boundingBox(), await logo.boundingBox()];
+  expect(box && chart && box.x >= chart.x && box.y >= chart.y && box.x + box.width <= chart.x + chart.width + 1 && box.y + box.height <= chart.y + chart.height + 1).toBeTruthy();
+  await expect(page.getByRole("link", { name: "TradingView" })).toHaveAttribute("href", "https://www.tradingview.com/");
+});
+
+test("the badge does not say Live when the exchange feed is down, in trouble or quiet", async ({ page }) => {
+  // Put a doctored feed state in front of the page's own socket.
+  let doctor = (v: Record<string, unknown>) => v;
+  await page.routeWebSocket(/\/ws/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((m) => {
+      const v = JSON.parse(String(m));
+      ws.send(v.type === "status" ? JSON.stringify(doctor(v)) : String(m));
+    });
+    ws.onMessage((m) => server.send(m));
+  });
+  doctor = (v) => ({ ...v, connected: false, last_change_ms: Date.now() - 90_000 });
+  await ready(page, /Feed down since/);
+  await expect(page.locator("#status")).not.toHaveText(/^Live$|^Replay data$/);
+  doctor = (v) => ({ ...v, connected: true, error: "Currency pair not supported XXX/USD" });
+  await expect(page.locator("#status")).toContainText("Exchange error", { timeout: 10_000 });
+  doctor = (v) => ({ ...v, connected: true, error: null, last_trade_ms: Number(v.now_ms) - 120_000 });
+  await expect(page.locator("#status")).toContainText("No trades for", { timeout: 10_000 });
+  doctor = (v) => v;
+  await expect(page.locator("#status")).toHaveText("Replay data", { timeout: 10_000 });
+});
+
+test("a gap note and incomplete candles stay on the page while live updates arrive", async ({ page }) => {
+  const now = Date.now();
+  await page.route("**/api/candles*", (route) =>
+    route.fulfill({
+      json: {
+        candles: [0, 1, 2].map((i) => ({ exchange: "replay", symbol: "BTC/USD", interval: "1s", open_ms: now - (10 - i) * 1000, open: "100", high: "101", low: "99", close: "100.5", volume: "1", trades: 1, first_ts_ms: now, last_ts_ms: now, closed: true, incomplete: i === 1 })),
+        next_before: null,
+        gaps: [{ exchange: "replay", symbol: "BTC/USD", from_ms: now - 60_000, to_ms: now - 30_000, reason: "disconnected" }],
+      },
+    }),
+  );
+  await page.goto("/");
+  await expect(page.locator("#gaps")).toContainText("No data from");
+  await expect(page.locator("#gaps")).toContainText("1 candles are incomplete");
+  const before = await page.locator("#last").textContent();
+  await expect.poll(async () => page.locator("#last").textContent(), { timeout: 15_000 }).not.toBe(before);
+  await expect(page.locator("#gaps")).toContainText("No data from"); // a live message did not wipe it
+});
+
+test("switching the market and the candle length keeps the page consistent", async ({ page }) => {
+  await ready(page);
+  await page.locator("#symbol").selectOption({ index: 1 });
+  await page.getByLabel("1m").check();
+  await page.getByLabel("1s").check();
+  await page.locator("#symbol").selectOption({ index: 0 });
+  await expect(page.locator("#status")).toHaveText("Replay data", { timeout: 15_000 });
+  await expect(page.locator("#last")).toContainText("Last");
 });

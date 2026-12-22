@@ -282,10 +282,13 @@ async fn read_loop(
                                 })
                                 .collect()
                         }
-                        Message::Subscribed(symbol) => vec![FeedEvent::Subscribed {
-                            exchange: name.to_owned(),
-                            symbol,
-                        }],
+                        Message::Subscribed(symbols) => symbols
+                            .into_iter()
+                            .map(|symbol| FeedEvent::Subscribed {
+                                exchange: name.to_owned(),
+                                symbol,
+                            })
+                            .collect(),
                         Message::Heartbeat {
                             symbol,
                             last_trade_id,

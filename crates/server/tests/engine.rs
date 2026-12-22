@@ -36,6 +36,13 @@ fn connected(at: i64) -> FeedEvent {
     }
 }
 
+fn subscribed(_at: i64) -> FeedEvent {
+    FeedEvent::Subscribed {
+        exchange: "replay".into(),
+        symbol: "BTC/USD".into(),
+    }
+}
+
 fn disconnected(at: i64) -> FeedEvent {
     FeedEvent::Disconnected {
         exchange: "replay".into(),
@@ -110,10 +117,18 @@ fn an_outage_is_a_gap_from_the_last_frame_that_grows_and_ends_at_the_next_answer
         (T0 + 5_000, T0 + 40_000)
     );
     e.on_event_at(connected(T0 + 50_000), T0 + 50_000);
+    // Connected is not enough: the gap ends when the subscription is acknowledged.
+    e.housekeeping(T0 + 50_500);
+    assert_eq!(
+        e.take_batch().gaps[0].to_ms,
+        T0 + 50_500,
+        "still open after Connected"
+    );
+    e.on_event_at(subscribed(T0 + 51_000), T0 + 51_000);
     let ended = e.take_batch();
     assert_eq!(
         (ended.gaps[0].from_ms, ended.gaps[0].to_ms),
-        (T0 + 5_000, T0 + 50_000)
+        (T0 + 5_000, T0 + 51_000)
     );
     e.housekeeping(T0 + 60_000);
     assert!(
@@ -136,7 +151,12 @@ fn a_restart_after_a_long_stop_opens_a_gap_until_the_feed_answers() {
         .into_iter()
         .map(|(e, s, snap)| ((e, s), snap))
         .collect();
-    let alive: HashMap<String, i64> = batch.alive.into_iter().collect();
+    let clean = batch.clean_stop;
+    let alive: HashMap<String, (i64, bool)> = batch
+        .alive
+        .into_iter()
+        .map(|(e, t)| (e, (t, clean)))
+        .collect();
 
     let mut second = Engine::new(BuilderConfig::default(), restored, None);
     second.resume(alive, T0 + 600_000); // ten minutes later, and the network is still down
@@ -147,6 +167,7 @@ fn a_restart_after_a_long_stop_opens_a_gap_until_the_feed_answers() {
     assert_eq!(b.gaps[0].from_ms, T0 + 1_000);
     assert_eq!(b.gaps[0].to_ms, T0 + 601_000);
     second.on_event_at(connected(T0 + 700_000), T0 + 700_000);
+    second.on_event_at(subscribed(T0 + 700_000), T0 + 700_000);
     let end = second.take_batch();
     assert_eq!(end.gaps[0].to_ms, T0 + 700_000);
 }
@@ -163,7 +184,12 @@ fn a_quiet_symbol_on_a_feed_that_was_alive_is_not_a_gap() {
         .into_iter()
         .map(|(e, s, snap)| ((e, s), snap))
         .collect();
-    let alive: HashMap<String, i64> = batch.alive.into_iter().collect();
+    let clean = batch.clean_stop;
+    let alive: HashMap<String, (i64, bool)> = batch
+        .alive
+        .into_iter()
+        .map(|(e, t)| (e, (t, clean)))
+        .collect();
     let mut second = Engine::new(BuilderConfig::default(), restored, None);
     second.resume(alive, T0 + 301_000); // restarted one second later
     second.on_event_at(connected(T0 + 301_500), T0 + 301_500);
@@ -570,4 +596,222 @@ proptest! {
         prop_assert!(d >= min / 2);
         prop_assert!(backoff_delay(min, max, attempt + 1, 1.0) >= backoff_delay(min, max, attempt, 1.0));
     }
+}
+
+#[test]
+fn the_generated_price_stays_in_a_sensible_band_for_months() {
+    use candlewire_server::replay::{next_price, Rng};
+    // 20 trades a second for 60 days would be 100 million steps; 20 million is enough to show the pull works.
+    for (base, seed) in [(6_500_000i64, 7u64), (350_000, 8), (100_000, 9)] {
+        let mut rng = Rng::new(seed);
+        let (mut p, mut lo, mut hi) = (base, base, base);
+        for _ in 0..20_000_000u32 {
+            p = next_price(&mut rng, p, base);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        assert!(
+            lo > base * 7 / 10 && hi < base * 13 / 10,
+            "base {base}: went from {lo} to {hi}"
+        );
+    }
+}
+
+// ---- the clock must never refuse a feed for ever (review 2, finding 1) ----
+
+fn kraken(ev: Trade) -> FeedEvent {
+    FeedEvent::Trade {
+        exchange: "kraken".into(),
+        trade: ev,
+    }
+}
+
+fn k_trade(id: u32, ts: i64) -> Trade {
+    trade(id, ts, 1)
+}
+
+fn k_connect(e: &mut Engine, at: i64) {
+    e.on_event_at(
+        FeedEvent::Connected {
+            exchange: "kraken".into(),
+            at_ms: at,
+        },
+        at,
+    );
+    e.on_event_at(
+        FeedEvent::Subscribed {
+            exchange: "kraken".into(),
+            symbol: "BTC/USD".into(),
+        },
+        at,
+    );
+}
+
+fn minute_trades(e: &mut Engine) -> u32 {
+    e.take_batch()
+        .candles
+        .iter()
+        .filter(|c| c.candle.interval == Interval::Minute)
+        .map(|c| c.candle.trades)
+        .sum()
+}
+
+/// An hour of live trades, one a second with 50 ms latency, starting at `from`. Returns how many were used.
+fn live_hour(e: &mut Engine, from: i64, first_id: u32) -> u32 {
+    for i in 0..3600u32 {
+        let ts = from + i64::from(i) * 1_000;
+        e.on_event_at(kraken(k_trade(first_id + i, ts)), ts + 50);
+    }
+    minute_trades(e)
+}
+
+/// Stops the engine cleanly and starts a new one from what it saved, as a restart would.
+fn restart(e: &mut Engine, now: i64) -> Engine {
+    let batch = e.final_batch(now);
+    let clean = batch.clean_stop;
+    let restored: Restored = batch
+        .states
+        .into_iter()
+        .map(|(x, s, snap)| ((x, s), snap))
+        .collect();
+    let alive: HashMap<String, (i64, bool)> = batch
+        .alive
+        .into_iter()
+        .map(|(x, t)| (x, (t, clean)))
+        .collect();
+    let mut next = Engine::new(BuilderConfig::default(), restored, None);
+    next.resume(alive, now + 1_000);
+    next
+}
+
+#[test]
+fn a_kraken_start_with_old_repeated_trades_still_uses_every_live_trade() {
+    for with_restart in [false, true] {
+        let mut e = engine();
+        k_connect(&mut e, T0);
+        // The snapshot: 50 trades 5 s apart, the newest 20 s old, all read at once.
+        for i in 0..50u32 {
+            e.on_event_at(
+                kraken(k_trade(i, T0 - 20_000 - i64::from(49 - i) * 5_000)),
+                T0 + 10,
+            );
+        }
+        assert_eq!(minute_trades(&mut e), 50, "the old trades are used too");
+        let mut e = if with_restart {
+            let mut n = restart(&mut e, T0 + 500);
+            k_connect(&mut n, T0 + 1_500);
+            n
+        } else {
+            e
+        };
+        assert_eq!(
+            live_hour(&mut e, T0 + 5_000, 1_000),
+            3600,
+            "restart: {with_restart}"
+        );
+    }
+}
+
+#[test]
+fn one_fifteen_second_old_first_trade_does_not_spoil_the_clock() {
+    // Coinbase sends its last match on subscribe; it can be old.
+    for with_restart in [false, true] {
+        let mut e = engine();
+        k_connect(&mut e, T0);
+        e.on_event_at(kraken(k_trade(1, T0 - 15_000)), T0 + 10);
+        let _ = minute_trades(&mut e);
+        let mut e = if with_restart {
+            let mut n = restart(&mut e, T0 + 500);
+            k_connect(&mut n, T0 + 1_500);
+            n
+        } else {
+            e
+        };
+        assert_eq!(
+            live_hour(&mut e, T0 + 5_000, 1_000),
+            3600,
+            "restart: {with_restart}"
+        );
+    }
+}
+
+#[test]
+fn a_fifteen_second_outage_with_repeated_trades_does_not_spoil_the_clock() {
+    for with_restart in [false, true] {
+        let mut e = engine();
+        k_connect(&mut e, T0);
+        for i in 0..100u32 {
+            let ts = T0 + i64::from(i) * 1_000;
+            e.on_event_at(kraken(k_trade(i, ts)), ts + 50);
+        }
+        let end = T0 + 99_000;
+        e.on_event_at(
+            FeedEvent::Disconnected {
+                exchange: "kraken".into(),
+                symbols: vec!["BTC/USD".into()],
+                at_ms: end,
+                reason: "x".into(),
+            },
+            end + 100,
+        );
+        let back = end + 15_000;
+        k_connect(&mut e, back);
+        for i in 50..100u32 {
+            e.on_event_at(kraken(k_trade(i, T0 + i64::from(i) * 1_000)), back + 10);
+            // repeated
+        }
+        let _ = minute_trades(&mut e);
+        let mut e = if with_restart {
+            let mut n = restart(&mut e, back + 500);
+            k_connect(&mut n, back + 1_500);
+            n
+        } else {
+            e
+        };
+        assert_eq!(
+            live_hour(&mut e, back + 5_000, 1_000),
+            3600,
+            "restart: {with_restart}"
+        );
+    }
+}
+
+#[test]
+fn a_host_clock_far_behind_is_loud_and_makes_healthz_bad() {
+    use candlewire_server::status::Status;
+    let status = Arc::new(Status::default());
+    let mut e =
+        Engine::new(BuilderConfig::default(), HashMap::new(), None).with_status(status.clone());
+    // Every trade is 15 s ahead of the host clock.
+    for i in 0..25u32 {
+        let wall = T0 + i64::from(i) * 1_000;
+        e.on_event_at(kraken(k_trade(i, wall + 15_000)), wall);
+    }
+    assert_eq!(minute_trades(&mut e), 0, "nothing was used");
+    assert!(status.snapshot()["kraken"].refused_since_used >= 20);
+}
+
+#[test]
+fn a_crash_restart_always_leaves_a_gap_even_when_it_is_quick() {
+    let mut first = engine();
+    first.on_event_at(connected(T0), T0);
+    first.on_event_at(event(trade(1, T0 + 100, 1)), T0 + 200);
+    first.housekeeping(T0 + 1_000);
+    let batch = first.take_batch(); // what the last flush wrote: not a clean stop
+    assert!(!batch.clean_stop);
+    let restored: Restored = batch
+        .states
+        .into_iter()
+        .map(|(e, s, snap)| ((e, s), snap))
+        .collect();
+    let alive: HashMap<String, (i64, bool)> = batch
+        .alive
+        .into_iter()
+        .map(|(e, t)| (e, (t, false)))
+        .collect();
+    let mut second = Engine::new(BuilderConfig::default(), restored, None);
+    second.resume(alive, T0 + 1_300); // back after 0.3 s, well inside the lateness allowance
+    let gaps = second.take_batch().gaps;
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].reason, "restart after a crash");
 }

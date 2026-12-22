@@ -76,6 +76,15 @@ pub fn generate_trades(
     out
 }
 
+/// One step of the generated price: a small random move and a gentle pull back to the base price,
+/// inside a band of half to double the base. Without the pull the walk drifts to nothing in weeks.
+pub fn next_price(rng: &mut Rng, cents: i64, base: i64) -> i64 {
+    let step = i64::try_from(rng.below(41)).unwrap_or(0) - 20;
+    let noise = cents * step / 20_000;
+    let pull = (base - cents) / 2_000;
+    (cents + noise + pull).clamp(base / 2, base.saturating_mul(2))
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplayConfig {
     pub symbols: Vec<String>,
@@ -98,6 +107,15 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
         .is_err()
     {
         return;
+    }
+    for symbol in &cfg.symbols {
+        let event = FeedEvent::Subscribed {
+            exchange: EXCHANGE.into(),
+            symbol: symbol.clone(),
+        };
+        if tx.send(event).await.is_err() {
+            return;
+        }
     }
     if let Some(path) = &cfg.file {
         match tokio::fs::read_to_string(path).await {
@@ -127,8 +145,7 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
         let now = now_ms();
         for (i, symbol) in cfg.symbols.iter().enumerate() {
             for _ in 0..per_tick {
-                let step = i64::try_from(rng.below(41)).unwrap_or(0) - 20;
-                let cents = (prices[i] + prices[i] * step / 20_000).max(1);
+                let cents = next_price(&mut rng, prices[i], base_cents(symbol));
                 prices[i] = cents;
                 next_id += 1;
                 let trade = Trade {
