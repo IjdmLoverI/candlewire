@@ -19,13 +19,18 @@ The core takes time as an argument and never reads a clock. Live feed, replay an
 3. The clock is the newest trade time seen, or the time passed to `close_due`, whichever is later. A candle closes when `end + lateness <= clock` (default lateness 2 s).
 4. A trade for a closed candle is rejected as `Late`. A repeated trade id is `Duplicate` (last 10,000 ids kept). Every rejection is counted in a metric.
 5. A quiet interval makes no candle. Gaps stay gaps. Disconnect periods are stored as gap rows so the API can say "no data here".
-6. Restart: open candles are saved at shutdown and loaded at start. After a restore, trades not newer than the newest restored trade are rejected as `Replayed`. So a restart neither loses nor doubles a trade that the feed does not repeat. Trades that happen while the service is down are missing, and a gap row says so.
+6. Restart and crash. For each symbol the writer saves a snapshot (open candles, the last 10,000 trade ids, the builder clock) in the same database transaction as the candle batch. So the database is always consistent with itself. After a restore the same rules apply as if the process never stopped: a repeat is a duplicate, an older trade inside the allowance is merged, a trade for an already closed candle is late. Trades are compared by the exchange trade id, not by time, so many trades on one millisecond are safe.
+   - Clean stop: the engine drains its queue, closes nothing early, and writes a final batch with the open candles. Nothing is lost.
+   - Crash (kill -9, power loss): the database holds everything up to the last committed batch (a batch is written every second or every 500 trades). Open candles are stored with `closed = false`. Trades received after the last commit are lost, at most about one second, unless the exchange sends them again: Kraken is subscribed with `snapshot: true`, which repeats the last 50 trades, and Coinbase sends the last match on subscribe. Those repeats are matched by trade id against the saved ids, so they fill the hole without doubling. If the stop was longer than the allowance, a gap row records the time between the last saved trade and the restart.
+   - This is tested by killing the real binary (SIGKILL) in replay mode and comparing its candles with an uninterrupted run (stage 3, runs in CI with PostgreSQL).
 
-Tested with unit tests and property tests: values are consistent, arrival order inside the allowance does not matter, a restart at any point gives the same candles as an uninterrupted run.
+Tested with unit tests and property tests: values are consistent, arrival order inside the allowance does not matter, a restart at any point (with repeated ids, equal timestamps and out-of-order arrival) gives the same candles as an uninterrupted run.
 
 ## Tables (PostgreSQL)
 
 ```
+builder_state(exchange text, symbol text, snapshot jsonb, saved_ms bigint,
+              primary key (exchange, symbol))
 candles(exchange text, symbol text, interval text, open_ms bigint,
         open numeric, high numeric, low numeric, close numeric, volume numeric,
         trades int, first_ts_ms bigint, last_ts_ms bigint, closed bool,

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Candle, Interval, Trade};
 
@@ -29,8 +30,6 @@ pub enum Rejected {
     Duplicate,
     /// Its candle is already closed (older than the lateness allowance).
     Late,
-    /// Not newer than what a restored candle already holds, so it may be a repeat from before the restart.
-    Replayed,
     /// Wrong symbol, zero or negative price, negative size, bad time, or a number too big to add.
     Invalid,
 }
@@ -45,10 +44,14 @@ pub struct Outcome {
     pub rejected: Option<Rejected>,
 }
 
-/// The open candles of one symbol, for a restart.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Everything a restart needs for one symbol: the open candles, the recent trade ids
+/// (oldest first) and the clock. Save it in the same transaction as the candles.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub candles: Vec<Candle>,
+    pub recent_ids: Vec<String>,
+    /// The builder clock. Candles older than this (plus the allowance) are closed and stay closed.
+    pub clock_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +71,9 @@ struct Open {
 ///   A candle closes when `end + lateness <= clock`. A trade for a closed candle is rejected as `Late`.
 /// * A repeated trade id is rejected as `Duplicate` (the last `dedupe_window` ids are kept).
 /// * No candle is made up for a quiet interval. A gap stays a gap.
-/// * After a restore, trades not newer than the newest restored trade are rejected as `Replayed`.
+/// * A snapshot holds the open candles, the recent trade ids and the clock. After a restore the same
+///   rules apply as if the process never stopped: a repeat is a `Duplicate`, an older trade inside the
+///   allowance is merged, a trade for an already closed candle is `Late`.
 #[derive(Debug, Clone)]
 pub struct CandleBuilder {
     symbol: String,
@@ -78,7 +83,6 @@ pub struct CandleBuilder {
     seen_order: VecDeque<String>,
     clock_ms: i64,
     seq: u64,
-    floor_ms: i64,
 }
 
 impl CandleBuilder {
@@ -91,18 +95,16 @@ impl CandleBuilder {
             seen_order: VecDeque::new(),
             clock_ms: i64::MIN,
             seq: 0,
-            floor_ms: i64::MIN,
         }
     }
 
     /// Continues from candles saved at shutdown.
     pub fn restore(symbol: impl Into<String>, cfg: BuilderConfig, snapshot: Snapshot) -> Self {
         let mut builder = Self::new(symbol, cfg);
-        for candle in snapshot.candles {
+        for candle in snapshot.candles.iter().cloned() {
             if candle.symbol != builder.symbol {
                 continue;
             }
-            builder.floor_ms = builder.floor_ms.max(candle.last_ts_ms);
             builder.clock_ms = builder.clock_ms.max(candle.last_ts_ms);
             builder.open.insert(
                 (candle.interval, candle.open_ms),
@@ -112,6 +114,12 @@ impl CandleBuilder {
                     last_seq: 0,
                 },
             );
+        }
+        if let Some(clock) = snapshot.clock_ms {
+            builder.clock_ms = builder.clock_ms.max(clock);
+        }
+        for id in &snapshot.recent_ids {
+            builder.remember(id);
         }
         builder
     }
@@ -124,6 +132,8 @@ impl CandleBuilder {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             candles: self.open.values().map(|o| o.candle.clone()).collect(),
+            recent_ids: self.seen_order.iter().cloned().collect(),
+            clock_ms: (self.clock_ms != i64::MIN).then_some(self.clock_ms),
         }
     }
 
@@ -135,10 +145,6 @@ impl CandleBuilder {
             || trade.qty < Decimal::ZERO
         {
             out.rejected = Some(Rejected::Invalid);
-            return out;
-        }
-        if trade.ts_ms <= self.floor_ms {
-            out.rejected = Some(Rejected::Replayed);
             return out;
         }
         if self.seen.contains(&trade.id) {

@@ -62,7 +62,7 @@ fn out_of_order_trades_inside_the_allowance_give_the_same_candle() {
     for i in [2, 0, 1] {
         shuffled.on_trade(&trades[i]);
     }
-    assert_eq!(ordered.snapshot(), shuffled.snapshot());
+    assert_eq!(ordered.snapshot().candles, shuffled.snapshot().candles);
     let snap = ordered.snapshot();
     let s = find(&snap.candles, Interval::Second, T0);
     assert_eq!((s.open, s.close), (dec!(10), dec!(11)));
@@ -136,8 +136,32 @@ fn bad_trades_are_rejected() {
     assert!(b.snapshot().candles.is_empty());
 }
 
+/// Runs `trades` straight through, and again with a restart after `cut` trades (the snapshot goes
+/// through JSON, as it would through the database). Returns both final snapshots.
+fn straight_and_restarted(
+    trades: &[Trade],
+    cut: usize,
+    cfg: BuilderConfig,
+) -> (Snapshot, Snapshot) {
+    let mut straight = CandleBuilder::new("BTC/USD", cfg);
+    for t in trades {
+        straight.on_trade(t);
+    }
+    let mut first = CandleBuilder::new("BTC/USD", cfg);
+    for t in &trades[..cut] {
+        first.on_trade(t);
+    }
+    let saved: Snapshot =
+        serde_json::from_str(&serde_json::to_string(&first.snapshot()).unwrap()).unwrap();
+    let mut second = CandleBuilder::restore("BTC/USD", cfg, saved);
+    for t in &trades[cut..] {
+        second.on_trade(t);
+    }
+    (straight.snapshot(), second.snapshot())
+}
+
 #[test]
-fn restart_continues_the_open_candle_without_loss_or_doubling() {
+fn restart_continues_the_open_candle_and_drops_a_repeated_trade() {
     let trades = vec![
         trade("1", T0 + 100, dec!(10), dec!(1)),
         trade("2", T0 + 300, dec!(12), dec!(2)),
@@ -154,15 +178,66 @@ fn restart_continues_the_open_candle_without_loss_or_doubling() {
         first.on_trade(t);
     }
     let mut second = CandleBuilder::restore("BTC/USD", BuilderConfig::default(), first.snapshot());
-    // The feed repeats a trade from before the stop, then goes on.
+    // The feed repeats a trade from before the stop (a snapshot after reconnect), then goes on.
     assert_eq!(
         second.on_trade(&trades[2]).rejected,
-        Some(Rejected::Replayed)
+        Some(Rejected::Duplicate)
     );
     for t in &trades[3..] {
         second.on_trade(t);
     }
     assert_eq!(second.snapshot(), straight.snapshot());
+}
+
+#[test]
+fn two_trades_on_the_same_millisecond_split_by_a_restart_are_both_kept() {
+    let trades = vec![
+        trade("1", T0 + 100, dec!(10), dec!(1)),
+        trade("2", T0 + 400, dec!(12), dec!(2)),
+        trade("3", T0 + 400, dec!(13), dec!(4)), // same millisecond as "2", arrives after the restart
+    ];
+    let (straight, restarted) = straight_and_restarted(&trades, 2, BuilderConfig::default());
+    assert_eq!(restarted, straight);
+    let s = restarted
+        .candles
+        .iter()
+        .find(|c| c.interval == Interval::Second)
+        .unwrap();
+    assert_eq!(s.trades, 3);
+    assert_eq!(s.volume, dec!(7));
+    assert_eq!(s.close, dec!(13));
+}
+
+#[test]
+fn an_older_trade_arriving_just_after_a_restart_is_merged_not_lost() {
+    let trades = vec![
+        trade("1", T0 + 100, dec!(10), dec!(1)),
+        trade("3", T0 + 600, dec!(12), dec!(1)),
+        trade("2", T0 + 300, dec!(8), dec!(1)), // older than "3", arrives after the restart
+    ];
+    let (straight, restarted) = straight_and_restarted(&trades, 2, BuilderConfig::default());
+    assert_eq!(restarted, straight);
+    let s = restarted
+        .candles
+        .iter()
+        .find(|c| c.interval == Interval::Second)
+        .unwrap();
+    assert_eq!((s.trades, s.low, s.close), (3, dec!(8), dec!(12)));
+}
+
+#[test]
+fn a_trade_for_a_candle_closed_before_the_restart_is_still_late() {
+    let cfg = BuilderConfig::default();
+    let mut first = CandleBuilder::new("BTC/USD", cfg);
+    first.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    first.on_trade(&trade("2", T0 + 5_000, dec!(11), dec!(1))); // closes the first second
+    let mut second = CandleBuilder::restore("BTC/USD", cfg, first.snapshot());
+    assert_eq!(
+        second
+            .on_trade(&trade("3", T0 + 200, dec!(9), dec!(1)))
+            .rejected,
+        Some(Rejected::Late)
+    );
 }
 
 fn arb_trades() -> impl Strategy<Value = Vec<Trade>> {
@@ -227,16 +302,9 @@ proptest! {
 
     #[test]
     fn a_restart_at_any_point_gives_the_same_candles(trades in arb_trades(), cut in 0usize..40) {
-        let mut sorted = trades.clone();
-        sorted.sort_by_key(|t| t.ts_ms);
-        sorted.dedup_by_key(|t| t.ts_ms); // one trade per millisecond keeps "newer than the restore" exact
-        let cut = cut.min(sorted.len());
-        let mut straight = CandleBuilder::new("BTC/USD", wide());
-        for t in &sorted { straight.on_trade(t); }
-        let mut first = CandleBuilder::new("BTC/USD", wide());
-        for t in &sorted[..cut] { first.on_trade(t); }
-        let mut second = CandleBuilder::restore("BTC/USD", wide(), first.snapshot());
-        for t in &sorted[cut..] { second.on_trade(t); }
-        prop_assert_eq!(second.snapshot(), straight.snapshot());
+        // Arrival order as generated: out of order, many trades on the same millisecond.
+        let cut = cut.min(trades.len());
+        let (straight, restarted) = straight_and_restarted(&trades, cut, wide());
+        prop_assert_eq!(restarted, straight);
     }
 }
