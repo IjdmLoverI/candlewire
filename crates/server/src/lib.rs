@@ -8,8 +8,10 @@ pub mod exchange;
 pub mod feed;
 pub mod metrics;
 pub mod replay;
+pub mod serve;
 pub mod status;
 pub mod store;
+pub mod supervise;
 
 /// Unix time in milliseconds from the system clock.
 pub fn now_ms() -> i64 {

@@ -1,9 +1,7 @@
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use axum::serve::ListenerExt;
 use candlewire_core::BuilderConfig;
 use candlewire_server::alerts::{AlertService, Delivery};
 use candlewire_server::api::{self, AppState, IpLimiter, MAX_WS_CLIENTS};
@@ -11,8 +9,10 @@ use candlewire_server::config::Config;
 use candlewire_server::engine::{run_engine, BatchSink, Engine, EngineConfig, WriterConfig};
 use candlewire_server::feed::{run_feed, FeedConfig, FeedEvent};
 use candlewire_server::replay::{run_replay, ReplayConfig};
+use candlewire_server::serve::{serve, ServeConfig};
 use candlewire_server::status::Status;
 use candlewire_server::store::Store;
+use candlewire_server::supervise::{supervise, Ended};
 use candlewire_server::{exchange, now_ms};
 use tokio::sync::{broadcast, mpsc, Semaphore};
 use tokio::task::JoinSet;
@@ -44,16 +44,14 @@ async fn main() -> ExitCode {
     }
 }
 
-/// What a task of the service reports when it ends.
-struct Ended {
-    name: &'static str,
-    ok: bool,
-}
-
 /// Returns `Ok(false)` when the service stopped but the last write, a task or a row failed.
+///
+/// Everything that can fail at start comes first (settings, database, alerts, the port). Only when all
+/// of it has worked is the run marked as running and are the engine and the feeds started, so a start
+/// that fails leaves the saved state as the last clean stop left it.
 async fn run() -> anyhow::Result<bool> {
     candlewire_server::install_crypto();
-    let cfg = Config::from_env();
+    let cfg = Config::from_env()?;
     info!(sources = ?cfg.sources, symbols = ?cfg.symbols, "starting");
 
     let store = Arc::new(
@@ -67,19 +65,36 @@ async fn run() -> anyhow::Result<bool> {
         .await
         .context("cannot load saved state")?;
     let alive = store.load_alive().await.context("cannot load feed state")?;
+    let alerts = Arc::new(
+        AlertService::load(
+            (*store).clone(),
+            Delivery {
+                allow_webhooks: cfg.allow_webhooks,
+                telegram_token: cfg.telegram_token.clone(),
+                per_address: cfg.alerts_per_ip,
+            },
+        )
+        .await
+        .context("cannot load alerts")?,
+    );
+    let listener = tokio::net::TcpListener::bind(cfg.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", cfg.listen))?;
+    info!(series = restored.len(), addr = %cfg.listen, "restored saved state, listening");
     // From now on a start that finds no clean stop knows this run crashed.
     store.mark_running().await.context("cannot mark the run")?;
-    info!(series = restored.len(), "restored saved state");
 
     let feeds_cancel = CancellationToken::new(); // stops the data sources
     let app_cancel = CancellationToken::new(); // stops the API and the helpers, after the engine is done
     let status = Arc::new(Status::default());
     let (live, _) = broadcast::channel(4096);
     let (tx, rx) = mpsc::channel::<FeedEvent>(10_000);
-    // Replaying recorded history: only the trades' own times may move the clock.
+    // Replaying a file with its own times: only the trades' times may move the clock, and its first
+    // candles are not partial.
     let engine_cfg = EngineConfig {
         builder: BuilderConfig::default(),
         wall_clock: !cfg.replay_fixed,
+        mark_start: !cfg.replay_fixed && cfg.sources.iter().any(|s| s != "replay"),
         ..EngineConfig::default()
     };
     let mut engine =
@@ -92,30 +107,28 @@ async fn run() -> anyhow::Result<bool> {
         let ok = run_engine(engine, rx, Some(sink), WriterConfig::default()).await;
         Ended { name: "engine", ok }
     });
-
-    let alerts = Arc::new(
-        AlertService::load(
-            (*store).clone(),
-            Delivery {
-                allow_webhooks: cfg.allow_webhooks,
-                telegram_token: cfg.telegram_token.clone(),
-            },
-        )
-        .await
-        .context("cannot load alerts")?,
-    );
     {
         let (alerts, rx, cancel) = (alerts.clone(), live.subscribe(), app_cancel.clone());
         tasks.spawn(async move {
             api::run_alert_checks(alerts, rx, cancel).await;
             Ended {
-                name: "alerts",
+                name: "alert checks",
+                ok: true,
+            }
+        });
+    }
+    {
+        let (alerts, cancel) = (alerts.clone(), app_cancel.clone());
+        tasks.spawn(async move {
+            alerts.run_worker(cancel).await;
+            Ended {
+                name: "alert worker",
                 ok: true,
             }
         });
     }
 
-    let mut feed_names: Vec<&'static str> = Vec::new();
+    let mut feeds = 0usize;
     for source in &cfg.sources {
         let (tx, cancel) = (tx.clone(), feeds_cancel.clone());
         if source == "replay" {
@@ -144,9 +157,10 @@ async fn run() -> anyhow::Result<bool> {
                 }
             });
         } else {
-            anyhow::bail!("unknown source {source}; use kraken, coinbase or replay");
+            // Config::from_env has checked the names; this is for a source added there and not here.
+            anyhow::bail!("unknown source {source}");
         }
-        feed_names.push("feed");
+        feeds += 1;
     }
     drop(tx);
 
@@ -163,21 +177,10 @@ async fn run() -> anyhow::Result<bool> {
         alerts_per_min: cfg.alerts_per_min,
         ws_ips: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
-    let listener = tokio::net::TcpListener::bind(&cfg.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", cfg.listen))?
-        // Small messages (one candle update) must not wait for the next one.
-        .tap_io(|tcp| {
-            let _ = tcp.set_nodelay(true);
-        });
-    info!(addr = %cfg.listen, "listening");
     {
-        let server_cancel = app_cancel.clone();
+        let cancel = app_cancel.clone();
         tasks.spawn(async move {
-            let app = api::router(state).into_make_service_with_connect_info::<SocketAddr>();
-            let result = axum::serve(listener, app)
-                .with_graceful_shutdown(async move { server_cancel.cancelled().await })
-                .await;
+            let result = serve(listener, api::router(state), cancel, ServeConfig::default()).await;
             if let Err(e) = &result {
                 error!(error = %e, "server error");
             }
@@ -205,60 +208,15 @@ async fn run() -> anyhow::Result<bool> {
         });
     }
 
-    // Run until a stop signal, or until a task ends that should have kept running. A feed ending is
-    // normal only when a recorded file was played to the end (`exit_when_done`).
-    let mut ok = true;
-    let mut feeds_left = feed_names.len();
-    let stop = wait_for_stop();
-    tokio::pin!(stop);
-    loop {
-        tokio::select! {
-            () = &mut stop => {
-                info!("stopping");
-                break;
-            }
-            ended = tasks.join_next() => match ended {
-                Some(Ok(e)) if e.name == "feed" && cfg.exit_when_done => {
-                    ok &= e.ok;
-                    feeds_left = feeds_left.saturating_sub(1);
-                    if feeds_left == 0 {
-                        info!("replay finished, stopping");
-                        break;
-                    }
-                }
-                Some(Ok(e)) => {
-                    error!(task = e.name, "a task ended while the service was running; stopping");
-                    ok = false;
-                    break;
-                }
-                Some(Err(e)) => {
-                    error!(error = %e, "a task failed while the service was running; stopping");
-                    ok = false;
-                    break;
-                }
-                None => break,
-            },
-        }
-    }
-
-    // Stop the feeds first. When they are gone the engine drains its queue and writes a last batch;
-    // only then the API and the helpers are stopped.
-    feeds_cancel.cancel();
-    while let Some(ended) = tasks.join_next().await {
-        match ended {
-            Ok(e) => {
-                ok &= e.ok;
-                if e.name == "engine" {
-                    app_cancel.cancel();
-                }
-            }
-            Err(e) => {
-                error!(error = %e, "a task failed during shutdown");
-                ok = false;
-                app_cancel.cancel();
-            }
-        }
-    }
+    let ok = supervise(
+        tasks,
+        wait_for_stop(),
+        &feeds_cancel,
+        &app_cancel,
+        feeds,
+        cfg.exit_when_done,
+    )
+    .await;
     info!(ok, "stopped");
     Ok(ok)
 }

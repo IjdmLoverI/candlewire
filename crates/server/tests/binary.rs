@@ -314,3 +314,54 @@ async fn sigkill_in_the_middle_then_a_restart_loses_and_doubles_no_candle() {
     reference.drop_it().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_start_that_fails_does_not_mark_the_last_clean_stop_as_a_crash() {
+    let db = TestDb::create("badstart").await;
+    let pool = db.pool().await;
+    let mut child = start(&db, &[("CANDLEWIRE_REPLAY_RATE", "50")]);
+    wait_for(&pool, "SELECT count(*) FROM candles", 2, 30).await;
+    assert!(Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(wait_exit(&mut child, 20).code(), Some(0));
+    let clean = |pool: PgPool| async move {
+        sqlx::query("SELECT clean FROM feed_state WHERE exchange = 'replay'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get::<bool, _>(0)
+    };
+    assert!(clean(pool.clone()).await, "the first run stopped cleanly");
+
+    // Settings that cannot work: exit code 1, at once, and the saved state still says "clean".
+    for (name, value) in [
+        ("CANDLEWIRE_SOURCES", "nope"),
+        ("CANDLEWIRE_SOURCES", ","),
+        ("CANDLEWIRE_REPLAY_RATE", "fast"),
+        ("CANDLEWIRE_RETENTION_1S_DAYS", "0"),
+    ] {
+        let mut bad = start(&db, &[(name, value)]);
+        let code = wait_exit(&mut bad, 20).code();
+        assert_eq!(code, Some(1), "{name}={value}");
+        assert!(
+            clean(pool.clone()).await,
+            "{name}={value} marked the run as started"
+        );
+    }
+    // The port is taken: also exit code 1 with the state untouched.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let listen = format!("127.0.0.1:{port}");
+    let mut bad = start(&db, &[("CANDLEWIRE_LISTEN", listen.as_str())]);
+    assert_eq!(wait_exit(&mut bad, 20).code(), Some(1));
+    assert!(
+        clean(pool.clone()).await,
+        "a port that was taken marked the run as started"
+    );
+    pool.close().await;
+    db.drop_it().await;
+}
