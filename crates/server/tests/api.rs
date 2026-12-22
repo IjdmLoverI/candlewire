@@ -36,6 +36,7 @@ struct App {
     http: reqwest::Client,
     status: Arc<Status>,
     cancel: CancellationToken,
+    server: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct Options {
@@ -112,7 +113,7 @@ async fn app_with(o: Options) -> App {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = cancel.clone();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         serve(listener, api::router(state), stop, ServeConfig::default())
             .await
             .unwrap();
@@ -126,6 +127,7 @@ async fn app_with(o: Options) -> App {
         http: reqwest::Client::new(),
         status,
         cancel,
+        server: Some(server),
     }
 }
 
@@ -1107,27 +1109,44 @@ async fn alerts_older_than_a_week_do_not_count_against_the_limit_any_more() {
 #[ignore = "needs DATABASE_URL"]
 async fn a_half_sent_request_does_not_hold_the_server_up_when_it_stops() {
     use tokio::io::AsyncWriteExt;
-    let a = app("t_api_stop").await;
+    let mut a = app("t_api_stop").await;
     let mut slow = tokio::net::TcpStream::connect(a.addr).await.unwrap();
     // The head of a POST with a body that never comes.
     slow.write_all(b"POST /api/alerts HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\nx-client-id: abcdefgh12345\r\n\r\n").await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let started = Instant::now();
     a.cancel.cancel(); // the stop signal
-                       // The server task is gone within the grace time (5 s), not when the client decides.
-    let gone = tokio::time::timeout(Duration::from_secs(8), async {
-        loop {
-            if tokio::net::TcpStream::connect(a.addr).await.is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
+                       // The server returns within the grace time (5 s), not when the client decides.
+    let server = a.server.take().unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(9), server).await;
     assert!(
-        gone.is_ok(),
-        "the listener was still there after {:?}",
+        done.is_ok(),
+        "the server was still running {:?} after the stop",
         started.elapsed()
     );
     drop(slow);
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_client_that_never_finishes_its_request_is_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let a = app("t_api_slow").await;
+    let mut slow = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    slow.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+        .await
+        .unwrap(); // the head is never finished
+    let started = Instant::now();
+    let mut buf = [0u8; 256];
+    let read = tokio::time::timeout(Duration::from_secs(15), slow.read(&mut buf)).await;
+    assert!(
+        read.is_ok(),
+        "the connection was still open after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(14),
+        "cut off after {:?}",
+        started.elapsed()
+    );
 }

@@ -4,9 +4,26 @@
 
 use std::time::Duration;
 
-use candlewire_server::supervise::{supervise, Ended};
+use candlewire_server::supervise::{supervise as supervise_inner, Ended};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+/// `supervise` with a guard: a supervisor that never returns is a failure, not a hung test.
+async fn supervise(
+    tasks: JoinSet<Ended>,
+    stop: impl std::future::Future<Output = ()>,
+    feeds: &CancellationToken,
+    app: &CancellationToken,
+    feed_count: usize,
+    exit_when_done: bool,
+) -> bool {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        supervise_inner(tasks, stop, feeds, app, feed_count, exit_when_done),
+    )
+    .await
+    .expect("the supervisor did not return in 60 s: the service would hang")
+}
 
 /// A task that waits for `token` and then ends with `ok`.
 fn waits_for(tasks: &mut JoinSet<Ended>, name: &'static str, token: CancellationToken, ok: bool) {
