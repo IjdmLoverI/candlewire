@@ -119,3 +119,37 @@ fn the_replay_rate_is_exact_over_a_second_whatever_the_tick() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn generated_replay_sends_the_rate_that_is_set_for_each_symbol() {
+    use candlewire_server::feed::FeedEvent;
+    use candlewire_server::replay::{run_replay, ReplayConfig};
+    use tokio_util::sync::CancellationToken;
+    for rate in [3u32, 7, 25] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10_000);
+        let cancel = CancellationToken::new();
+        let cfg = ReplayConfig {
+            symbols: vec!["BTC/USD".into(), "ETH/USD".into()],
+            trades_per_sec: rate,
+            file: None,
+            seed: 1,
+            fixed: false,
+        };
+        let task = tokio::spawn(run_replay(cfg, tx, cancel.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(9_950)).await; // ten ticks of 100 ms a second, a hundred ticks
+        cancel.cancel();
+        task.await.unwrap();
+        let mut per_symbol: HashMap<String, u32> = HashMap::new();
+        while let Ok(event) = rx.try_recv() {
+            if let FeedEvent::Trade { trade, .. } = event {
+                *per_symbol.entry(trade.symbol).or_default() += 1;
+            }
+        }
+        for (symbol, n) in per_symbol {
+            assert!(
+                n.abs_diff(rate * 10) <= 1,
+                "{symbol}: {n} trades in 10 s at rate {rate}"
+            );
+        }
+    }
+}

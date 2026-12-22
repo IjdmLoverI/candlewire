@@ -13,12 +13,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{middleware, Json, Router};
 use candlewire_core::Interval;
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use crate::alerts::{Alert, AlertError, AlertService, Direction, OutboxEntry, Target};
+use crate::alerts::{Alert, AlertError, AlertService, NewAlert, OutboxEntry};
 use crate::config::Cidr;
 use crate::engine::{ExCandle, GapRow};
 use crate::metrics;
@@ -438,20 +437,6 @@ fn client_id(headers: &HeaderMap) -> Result<String, ApiError> {
     }
 }
 
-#[derive(Deserialize)]
-struct NewAlert {
-    exchange: String,
-    symbol: String,
-    direction: Direction,
-    price: Decimal,
-    #[serde(default = "default_target")]
-    target: Target,
-}
-
-fn default_target() -> Target {
-    Target::Outbox
-}
-
 async fn create_alert(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -474,18 +459,7 @@ async fn create_alert(
         return Err(bad("unknown exchange or symbol"));
     }
     let owner = st.alerts.owner(ip);
-    let alert = st
-        .alerts
-        .create(
-            &client,
-            &owner,
-            &body.exchange,
-            &body.symbol,
-            body.direction,
-            body.price,
-            body.target,
-        )
-        .await?;
+    let alert = st.alerts.create(&client, &owner, body).await?;
     Ok((StatusCode::CREATED, Json(alert)))
 }
 

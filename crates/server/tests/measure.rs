@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg(target_os = "linux")]
 
-//! One honest measurement of the real binary. Run it with
+//! One measurement of the real binary. Run it with
 //! `DATABASE_URL=... cargo test --release -p candlewire-server --test measure -- --ignored --nocapture`.
 //! It prints plain `key: value` lines; CI copies them into the job summary together with the machine.
 

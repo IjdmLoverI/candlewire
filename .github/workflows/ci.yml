@@ -57,8 +57,27 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - name: The compose file is valid and every variable it passes is set
-        run: docker compose config --quiet
+      - name: Compose passes the settings the hosting guide lists
+        env:
+          CANDLEWIRE_SOURCES: kraken
+          CANDLEWIRE_SYMBOLS: "BTC/USD"
+          CANDLEWIRE_REPLAY_RATE: "33"
+          CANDLEWIRE_SILENCE_SECS: "44"
+          CANDLEWIRE_ALLOW_WEBHOOKS: "true"
+          CANDLEWIRE_TRUSTED_PROXY: "172.18.0.0/16"
+          CANDLEWIRE_WS_PER_IP: "7"
+          CANDLEWIRE_ALERTS_PER_MIN: "8"
+          CANDLEWIRE_ALERTS_PER_IP: "9"
+          CANDLEWIRE_RETENTION_1S_DAYS: "14"
+          CANDLEWIRE_RETENTION_1M_DAYS: "61"
+          RUST_LOG: debug
+        run: |
+          set -e
+          docker compose config > compose.out
+          for want in "CANDLEWIRE_SOURCES: kraken" "CANDLEWIRE_REPLAY_RATE: \"33\"" "CANDLEWIRE_SILENCE_SECS: \"44\"" "CANDLEWIRE_ALLOW_WEBHOOKS: \"true\"" "CANDLEWIRE_TRUSTED_PROXY: 172.18.0.0/16" "CANDLEWIRE_WS_PER_IP: \"7\"" "CANDLEWIRE_ALERTS_PER_MIN: \"8\"" "CANDLEWIRE_ALERTS_PER_IP: \"9\"" "CANDLEWIRE_RETENTION_1S_DAYS: \"14\"" "CANDLEWIRE_RETENTION_1M_DAYS: \"61\"" "RUST_LOG: debug"; do
+            grep -q "$want" compose.out || { echo "missing in the compose config: $want"; cat compose.out; exit 1; }
+          done
+          rm compose.out
       - name: Start as the README says (replay data, no internet needed); only the alert limits are raised, the browser tests make many alerts from one address
         env:
           CANDLEWIRE_ALERTS_PER_MIN: "1000"

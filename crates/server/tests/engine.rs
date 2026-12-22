@@ -429,8 +429,8 @@ async fn a_stalled_database_does_not_stop_the_engine_reading_trades() {
         Some(sink.clone() as Arc<dyn BatchSink>),
         quick_writer(),
     ));
-    let base = now();
-    // The queue holds 100 events. If the engine waited for the database, sending 3000 would block for ever.
+    let base = now() - now() % 60_000; // a whole minute, so all trades are in one minute candle
+                                       // The queue holds 100 events. If the engine waited for the database, sending 3000 would block for ever.
     tx.send(connected(base)).await.unwrap();
     for i in 1..=3000u32 {
         tx.send(event(trade(i, base + i64::from(i % 900), 1)))
@@ -617,7 +617,7 @@ fn the_generated_price_stays_in_a_sensible_band_for_months() {
     }
 }
 
-// ---- the clock must never refuse a feed for ever (review 2, finding 1) ----
+// ---- the clock must never refuse a feed for ever ----
 
 fn kraken(ev: Trade) -> FeedEvent {
     FeedEvent::Trade {

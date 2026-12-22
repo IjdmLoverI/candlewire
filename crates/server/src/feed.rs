@@ -3,7 +3,7 @@
 //! * Reconnects with growing pauses and jitter.
 //! * Treats a stream with no frame at all for `silence` as dead and reconnects.
 //! * Counts frames it cannot read; many in a row also make it reconnect.
-//! * Reports every outage as a gap with honest start and end times. It never makes up trades.
+//! * Reports every outage as a gap with the start and end times it saw. It never makes up trades.
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -39,6 +39,21 @@ impl Direction {
     }
 }
 
+/// What a visitor asks for.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewAlert {
+    pub exchange: String,
+    pub symbol: String,
+    pub direction: Direction,
+    pub price: Decimal,
+    #[serde(default = "default_target")]
+    pub target: Target,
+}
+
+fn default_target() -> Target {
+    Target::Outbox
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Target {
@@ -338,12 +353,15 @@ impl AlertService {
         &self,
         client: &str,
         owner: &str,
-        exchange: &str,
-        symbol: &str,
-        direction: Direction,
-        price: Decimal,
-        target: Target,
+        new: NewAlert,
     ) -> Result<Alert, AlertError> {
+        let NewAlert {
+            exchange,
+            symbol,
+            direction,
+            price,
+            target,
+        } = new;
         if price <= Decimal::ZERO {
             return Err(AlertError::BadPrice);
         }
@@ -374,8 +392,8 @@ impl AlertService {
             id: uuid::Uuid::new_v4().to_string(),
             client: client.to_owned(),
             owner: owner.to_owned(),
-            exchange: exchange.to_owned(),
-            symbol: symbol.to_owned(),
+            exchange,
+            symbol,
             direction,
             price,
             target,

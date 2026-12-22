@@ -121,26 +121,43 @@ fn wait_exit(child: &mut Child, secs: u64) -> std::process::ExitStatus {
     }
 }
 
-type Row8 = (
-    String,
-    i64,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i32,
-    bool,
-    bool,
-);
+/// One row of the `candles` table, every column but the exchange and the symbol (constant in these tests).
+#[derive(Debug, PartialEq)]
+struct CandleRow {
+    interval: String,
+    open_ms: i64,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: String,
+    trades: i32,
+    first_ts_ms: i64,
+    last_ts_ms: i64,
+    closed: bool,
+    incomplete: bool,
+}
 
-async fn candles(pool: &PgPool) -> Vec<Row8> {
-    sqlx::query("SELECT interval, open_ms, open::text, high::text, low::text, close::text, volume::text, trades, closed, incomplete FROM candles ORDER BY interval, open_ms")
+async fn candles(pool: &PgPool) -> Vec<CandleRow> {
+    sqlx::query("SELECT interval, open_ms, open::text, high::text, low::text, close::text, volume::text, trades, first_ts_ms, last_ts_ms, closed, incomplete FROM candles ORDER BY interval, open_ms")
         .fetch_all(pool)
         .await
         .unwrap()
         .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9)))
+        .map(|r| CandleRow {
+            interval: r.get(0),
+            open_ms: r.get(1),
+            open: r.get(2),
+            high: r.get(3),
+            low: r.get(4),
+            close: r.get(5),
+            volume: r.get(6),
+            trades: r.get(7),
+            first_ts_ms: r.get(8),
+            last_ts_ms: r.get(9),
+            closed: r.get(10),
+            incomplete: r.get(11),
+        })
         .collect()
 }
 
@@ -283,9 +300,9 @@ async fn sigkill_in_the_middle_then_a_restart_loses_and_doubles_no_candle() {
     assert_eq!(wait_exit(&mut child, 60).code(), Some(0));
 
     let got = candles(&pool).await;
-    let keys = |rows: &[Row8]| {
+    let keys = |rows: &[CandleRow]| {
         rows.iter()
-            .map(|r| (r.0.clone(), r.1))
+            .map(|r| (r.interval.clone(), r.open_ms))
             .collect::<std::collections::BTreeSet<_>>()
     };
     let (gk, wk) = (keys(&got), keys(&want));
@@ -299,7 +316,10 @@ async fn sigkill_in_the_middle_then_a_restart_loses_and_doubles_no_candle() {
         seen.saturating_sub(50)
     );
     for (g, w) in got.iter().zip(&want) {
-        assert_eq!(g, w, "every column, closed and incomplete included");
+        assert_eq!(
+            g, w,
+            "every column of the table but the exchange and the symbol"
+        );
     }
     // The restart came well inside two seconds, but the stop was a crash, so the missing time is recorded.
     let gaps: i64 = sqlx::query("SELECT count(*) FROM gaps WHERE reason = 'restart after a crash'")

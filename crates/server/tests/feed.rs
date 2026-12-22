@@ -116,7 +116,7 @@ fn trade_ids(events: &[FeedEvent]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_dropped_connection_reconnects_and_reports_an_honest_gap() {
+async fn a_dropped_connection_reconnects_and_reports_a_gap() {
     let url = fake_exchange(vec![
         Behaviour::FramesThenClose(&[T1]),
         Behaviour::FramesThenClose(&[T2]),
