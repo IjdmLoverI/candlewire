@@ -34,7 +34,7 @@ jobs:
     env:
       DATABASE_URL: postgres://candlewire:candlewire@localhost:5432/candlewire
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   web:
@@ -56,10 +56,13 @@ jobs:
     needs: checks
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - name: Start as the README says (replay data, no internet needed); only the alert limit is raised, the browser tests make many alerts from one address
+      - uses: actions/checkout@v7
+      - name: The compose file is valid and every variable it passes is set
+        run: docker compose config --quiet
+      - name: Start as the README says (replay data, no internet needed); only the alert limits are raised, the browser tests make many alerts from one address
         env:
           CANDLEWIRE_ALERTS_PER_MIN: "1000"
+          CANDLEWIRE_ALERTS_PER_IP: "1000"
         run: docker compose up -d --build --wait --wait-timeout 300
       - name: Smoke test over HTTP
         run: |
@@ -75,23 +78,23 @@ jobs:
             docker image ls --format "image {{.Repository}}:{{.Tag}} {{.Size}}" | grep -i candlewire
             docker stats --no-stream --format "memory {{.Name}} {{.MemUsage}}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Browser tests
         working-directory: web-tests
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
           mkdir -p shots
           npx playwright test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: screenshots
           path: web-tests/shots
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: playwright-report
@@ -121,7 +124,7 @@ jobs:
     env:
       DATABASE_URL: postgres://candlewire:candlewire@localhost:5432/candlewire
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Run the measurement
         shell: bash

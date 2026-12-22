@@ -42,7 +42,7 @@ async function layoutProblems(page: Page): Promise<string[]> {
   });
 }
 
-async function ready(page: Page, status: RegExp = /Replay data|Live/) {
+async function ready(page: Page, status: RegExp = /^(Replay data|Live)$/) {
   await page.goto("/");
   await expect(page.locator("#status")).toHaveText(status, { timeout: 20_000 });
   await expect(page.locator("#last")).toContainText("Last", { timeout: 20_000 });
@@ -129,16 +129,24 @@ test("no serious accessibility problems, in both languages", async ({ page }) =>
   }
 });
 
-test("screenshots at 390 and 1440 px", async ({ page }) => {
-  for (const [width, height] of [[390, 844], [1440, 960]]) {
+/** A state that looks alive: real-looking price, the alert fired and shown in the outbox. */
+for (const [width, height] of [[390, 720], [1440, 720]]) {
+  test(`screenshot at ${width} px`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await ready(page);
+    const last = (await page.locator("#last").textContent()) ?? "";
+    const price = /Last ([0-9.]+)/.exec(last)?.[1];
+    expect(price, "the page shows a price").toBeTruthy();
+    // An alert 0.5% under the price, "above", fires on the next move up; one at 0.01 fires at once.
     await page.locator("#a-price").fill("0.01");
     await page.getByRole("button", { name: "Add alert" }).click();
+    await expect(page.locator("#a-msg")).toContainText("Alert added");
+    await expect(page.locator("#alerts li").first()).toContainText("fired", { timeout: 20_000 });
     await expect(page.locator("#outbox li").first()).toContainText("replay data", { timeout: 20_000 });
+    await page.waitForTimeout(1500); // a few more candles on the chart
     await page.screenshot({ path: `shots/${width}.png`, fullPage: true });
-  }
-});
+  });
+}
 
 test("the TradingView logo is shown inside the chart, with a link", async ({ page }) => {
   await ready(page);
@@ -146,7 +154,8 @@ test("the TradingView logo is shown inside the chart, with a link", async ({ pag
   await expect(logo).toBeVisible();
   const [chart, box] = [await page.locator("#chart").boundingBox(), await logo.boundingBox()];
   expect(box && chart && box.x >= chart.x && box.y >= chart.y && box.x + box.width <= chart.x + chart.width + 1 && box.y + box.height <= chart.y + chart.height + 1).toBeTruthy();
-  await expect(page.getByRole("link", { name: "TradingView", exact: true })).toHaveAttribute("href", "https://www.tradingview.com/");
+  await expect(page.getByRole("link", { name: /TradingView Lightweight Charts/ })).toHaveAttribute("href", "https://www.tradingview.com/");
+  await expect(page.locator("footer")).toContainText("Copyright");
 });
 
 test("the badge does not say Live when the exchange feed is down, in trouble or quiet", async ({ page }) => {
@@ -161,12 +170,12 @@ test("the badge does not say Live when the exchange feed is down, in trouble or 
     ws.onMessage((m) => server.send(m));
   });
   doctor = (v) => ({ ...v, connected: false, last_change_ms: Date.now() - 90_000 });
-  await ready(page, /Feed down since/);
+  await ready(page, /^Exchange feed down since \d\d:\d\d:\d\d UTC$/);
   await expect(page.locator("#status")).not.toHaveText(/^Live$|^Replay data$/);
   doctor = (v) => ({ ...v, connected: true, error: "Currency pair not supported XXX/USD" });
   await expect(page.locator("#status")).toContainText("Exchange error", { timeout: 10_000 });
   doctor = (v) => ({ ...v, connected: true, error: null, last_trade_ms: Number(v.now_ms) - 120_000 });
-  await expect(page.locator("#status")).toContainText("No trades for", { timeout: 10_000 });
+  await expect(page.locator("#status")).toContainText(/No trades for \d+ s/, { timeout: 10_000 });
   doctor = (v) => v;
   await expect(page.locator("#status")).toHaveText("Replay data", { timeout: 10_000 });
 });
@@ -184,7 +193,8 @@ test("a gap note and incomplete candles stay on the page while live updates arri
   );
   await page.goto("/");
   await expect(page.locator("#gaps")).toContainText("No data from");
-  await expect(page.locator("#gaps")).toContainText("1 candles are incomplete");
+  await expect(page.locator("#gaps")).toContainText("connection lost");
+  await expect(page.locator("#gaps")).toContainText("Incomplete candles: 1");
   const before = await page.locator("#last").textContent();
   await expect.poll(async () => page.locator("#last").textContent(), { timeout: 15_000 }).not.toBe(before);
   await expect(page.locator("#gaps")).toContainText("No data from"); // a live message did not wipe it
@@ -198,4 +208,72 @@ test("switching the market and the candle length keeps the page consistent", asy
   await page.locator("#symbol").selectOption({ index: 0 });
   await expect(page.locator("#status")).toHaveText("Replay data", { timeout: 15_000 });
   await expect(page.locator("#last")).toContainText("Last");
+});
+
+test("every time on the page is UTC and says so", async ({ page }) => {
+  await ready(page);
+  await expect(page.locator("#tz")).toContainText("UTC");
+  await page.locator("#a-price").fill("0.01");
+  await page.getByRole("button", { name: "Add alert" }).click();
+  await expect(page.locator("#outbox li").first()).toContainText(/\d\d\/\d\d\/\d{4}, \d\d:\d\d:\d\d UTC/, { timeout: 20_000 });
+});
+
+test("prices are read the way a person writes them", async ({ page }) => {
+  await ready(page);
+  const parse = (text: string) => page.evaluate((t) => (window as any).__cw.parsePrice(t), text);
+  expect(await parse("65000.5")).toEqual({ ok: true, value: "65000.5" });
+  expect(await parse("0,5")).toEqual({ ok: true, value: "0.5" });
+  expect(await parse("65000,5")).toEqual({ ok: true, value: "65000.5" });
+  expect((await parse("70,000")) as { reason: string }).toMatchObject({ ok: false, reason: "price_thousands" });
+  expect((await parse("1,234,567.5")) as { reason: string }).toMatchObject({ ok: false, reason: "price_thousands" });
+  expect(await parse("abc")).toMatchObject({ ok: false });
+  expect(await parse("0")).toMatchObject({ ok: false });
+  await page.locator("#a-price").fill("70,000");
+  await page.getByRole("button", { name: "Add alert" }).click();
+  await expect(page.locator("#a-msg")).toContainText("thousands separator");
+});
+
+test("a failed remove says so and keeps the alert in the list", async ({ page, pageProblems }) => {
+  await ready(page);
+  await page.locator("#a-direction").selectOption("below");
+  await page.locator("#a-price").fill("0.02");
+  await page.getByRole("button", { name: "Add alert" }).click();
+  await expect(page.locator("#alerts li").first()).toContainText("0.02");
+  await page.route("**/api/alerts/*", (route) => (route.request().method() === "DELETE" ? route.fulfill({ status: 500, json: { error: "something went wrong" } }) : route.continue()));
+  await page.getByRole("button", { name: /Remove/ }).first().click();
+  await expect(page.locator("#a-msg")).toContainText("Could not remove");
+  await expect(page.locator("#alerts li").first()).toContainText("0.02");
+  await page.unroute("**/api/alerts/*");
+  await page.getByRole("button", { name: /Remove/ }).first().click();
+  await expect(page.locator("#a-msg")).toContainText("removed");
+  // The browser logs the doctored 500 itself; that one message is expected here.
+  pageProblems.splice(0, pageProblems.length, ...pageProblems.filter((p) => !p.includes("500")));
+});
+
+test("the Ukrainian page is Ukrainian in every visible word", async ({ page }) => {
+  await ready(page);
+  await page.locator("#a-price").fill("0.01");
+  await page.getByRole("button", { name: "Add alert" }).click();
+  await expect(page.locator("#outbox li").first()).toContainText("replay data", { timeout: 20_000 });
+  await page.locator("#lang").click();
+  await expect(page.locator("#status")).toHaveText("Дані повтору");
+  await expect(page.locator("#outbox li").first()).toContainText("дані повтору");
+  const words = await page.evaluate(() => {
+    const out: string[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const el = n.parentElement;
+      if (!el || el.closest("#chart, script, style, noscript")) continue;
+      const text = (n.textContent ?? "").trim();
+      if (text) out.push(text);
+    }
+    for (const el of Array.from(document.querySelectorAll("[aria-label]"))) {
+      if (!el.closest("#chart")) out.push(el.getAttribute("aria-label") ?? "");
+    }
+    for (const o of Array.from(document.querySelectorAll("option"))) out.push(o.textContent ?? "");
+    return out;
+  });
+  const allowed = new Set(["Candlewire", "Telegram", "TradingView", "Lightweight", "Charts", "UTC", "BTC", "ETH", "USD", "UK", "EN", "Copyright", "Inc", "English"]);
+  const english = words.flatMap((w) => w.split(/[^A-Za-z]+/)).filter((w) => w.length > 2 && !allowed.has(w));
+  expect(english, "English words left on the Ukrainian page").toEqual([]);
 });

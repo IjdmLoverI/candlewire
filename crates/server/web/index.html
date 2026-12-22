@@ -12,7 +12,7 @@
   <header class="top">
     <h1>Candlewire</h1>
     <div class="top-right">
-      <span id="status" class="badge" role="status" aria-live="polite"></span>
+      <span id="status" class="badge" role="status" aria-live="polite"><span id="status-text"></span> <span id="status-age" aria-hidden="true"></span></span>
       <button id="lang" type="button" class="ghost" aria-label="Language">UK</button>
     </div>
   </header>
@@ -34,13 +34,14 @@
         </fieldset>
         <p id="last" class="last" aria-live="off"></p>
       </div>
-      <div id="chart" role="group" aria-label="Candlestick chart"></div>
+      <div id="chart" role="group" aria-label="Candlestick chart" data-i18n-label="chartLabel"></div>
+      <p id="tz" class="muted" data-i18n="tz">All times on this page are UTC.</p>
       <p id="note" class="muted" role="status"></p>
       <p id="gaps" class="muted"></p>
     </section>
 
     <section aria-labelledby="alert-title" class="card">
-      <h2 id="alert-title" data-i18n="alertsTitle">Price alerts</h2>
+      <h2 id="alert-title" tabindex="-1" data-i18n="alertsTitle">Price alerts</h2>
       <form id="alert-form" novalidate>
         <label>
           <span data-i18n="when">Tell me when the price goes</span>
@@ -64,18 +65,20 @@
         <button type="submit" id="a-submit" data-i18n="addAlert">Add alert</button>
       </form>
       <p id="a-msg" class="muted" role="status"></p>
+      <p id="alerts-note" class="muted"></p>
       <ul id="alerts" class="list"></ul>
     </section>
 
     <section aria-labelledby="outbox-title" class="card">
       <h2 id="outbox-title" data-i18n="outboxTitle">Outbox</h2>
+      <p id="outbox-note" class="muted"></p>
       <ul id="outbox" class="list"></ul>
     </section>
   </main>
 
   <footer class="foot">
-    <span data-i18n="footer">Read-only prices. No trading, no keys, no advice.</span>
-    <span><a href="https://www.tradingview.com/" rel="noopener">TradingView</a> <a href="/vendor/NOTICE-lightweight-charts.txt">Lightweight Charts</a></span>
+    <span data-i18n="footerNote">Read-only prices. No trading, no keys, no advice.</span>
+    <span><span data-i18n="footerCharts">Charts:</span> <a href="https://www.tradingview.com/" rel="noopener">TradingView Lightweight Charts&trade;</a>, Copyright &copy; 2026 TradingView, Inc. <a href="/vendor/LICENSE-lightweight-charts.txt" data-i18n="footerLicence">Licence</a></span>
   </footer>
   <script src="/vendor/lightweight-charts.js"></script>
   <script src="/app.js"></script>
