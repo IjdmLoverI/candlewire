@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use candlewire_core::{BuilderConfig, Interval, Snapshot, Trade};
-use candlewire_server::engine::{run_engine, Batch, BatchSink, Engine, WriterConfig};
+use candlewire_core::{BuilderConfig, CandleBuilder, Interval, Snapshot, Trade};
+use candlewire_server::engine::{
+    run_engine, Batch, BatchSink, Engine, ExCandle, SinkError, WriterConfig,
+};
 use candlewire_server::feed::{backoff_delay, FeedEvent};
 use candlewire_server::replay::generate_trades;
 use proptest::prelude::*;
@@ -334,20 +336,27 @@ struct FakeSink {
     fail_first: AtomicU32,
     stall: tokio::sync::Notify,
     stalled: std::sync::atomic::AtomicBool,
+    /// A candle with this start time is refused for good, as a database constraint would.
+    refuse_open_ms: Mutex<Option<i64>>,
 }
 
 impl BatchSink for FakeSink {
     fn write<'a>(
         &'a self,
         batch: &'a Batch,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SinkError>> + Send + 'a>>
+    {
         Box::pin(async move {
             if self.stalled.load(Ordering::SeqCst) {
                 self.stall.notified().await;
             }
+            let refused = *self.refuse_open_ms.lock().unwrap();
+            if refused.is_some_and(|ms| batch.candles.iter().any(|c| c.candle.open_ms == ms)) {
+                return Err(SinkError::Permanent("value out of range".into()));
+            }
             if self.fail_first.load(Ordering::SeqCst) > 0 {
                 self.fail_first.fetch_sub(1, Ordering::SeqCst);
-                return Err("fake failure".into());
+                return Err(SinkError::Temporary("fake failure".into()));
             }
             self.batches.lock().unwrap().push(batch.clone());
             Ok(())
@@ -442,6 +451,98 @@ async fn failed_writes_are_retried_and_a_dead_database_ends_with_false() {
     tx.send(event(trade(1, now(), 1))).await.unwrap();
     drop(tx);
     assert!(!task.await.unwrap(), "the last batch could not be written");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_the_database_refuses_is_dropped_and_counted_and_the_rest_goes_in() {
+    let sink = Arc::new(FakeSink::default());
+    let base = now() - now() % 1_000;
+    *sink.refuse_open_ms.lock().unwrap() = Some(base + 1_000);
+    let before = candlewire_server::metrics::get().rows_refused.get();
+    let (tx, rx) = mpsc::channel(100);
+    let task = tokio::spawn(run_engine(
+        engine(),
+        rx,
+        Some(sink.clone() as Arc<dyn BatchSink>),
+        quick_writer(),
+    ));
+    for i in 0..3u32 {
+        tx.send(event(trade(i + 1, base + 100 + i64::from(i) * 1_000, 1)))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    assert!(
+        !task.await.unwrap(),
+        "a dropped row makes the exit status say so"
+    );
+    assert!(candlewire_server::metrics::get().rows_refused.get() > before);
+    let mut all = Batch::default();
+    for b in sink.batches.lock().unwrap().iter() {
+        all.merge(b.clone());
+    }
+    let seconds: Vec<i64> = all
+        .candles
+        .iter()
+        .filter(|c| c.candle.interval == Interval::Second)
+        .map(|c| c.candle.open_ms)
+        .collect();
+    assert!(
+        !seconds.contains(&(base + 1_000)),
+        "the refused candle is not there"
+    );
+    assert!(
+        seconds.contains(&base) && seconds.contains(&(base + 2_000)),
+        "its neighbours are"
+    );
+    assert!(
+        all.candles
+            .iter()
+            .any(|c| c.candle.interval == Interval::Minute),
+        "the minute candle was written"
+    );
+}
+
+#[test]
+fn trim_keeps_open_candles_and_the_newest_closed_ones_and_leaves_gap_rows() {
+    let make = |open_ms: i64, closed: bool| {
+        let t = trade(1, open_ms + 10, 1);
+        let mut b = CandleBuilder::new("BTC/USD", BuilderConfig::default());
+        b.on_trade(&t);
+        let c = b
+            .snapshot()
+            .candles
+            .into_iter()
+            .find(|c| c.interval == Interval::Second)
+            .unwrap();
+        ExCandle::new("replay", c, closed)
+    };
+    let mut batch = Batch::default();
+    for i in 0..10 {
+        batch.candles.push(make(T0 + i * 1_000, i >= 2)); // two open (the oldest), eight closed
+    }
+    batch.trim(6);
+    assert_eq!(batch.candles.len(), 6);
+    assert_eq!(
+        batch.candles.iter().filter(|c| !c.closed).count(),
+        2,
+        "open candles are kept"
+    );
+    let closed_starts: Vec<i64> = batch
+        .candles
+        .iter()
+        .filter(|c| c.closed)
+        .map(|c| c.candle.open_ms)
+        .collect();
+    assert!(
+        closed_starts.iter().all(|s| *s >= T0 + 6_000),
+        "the newest closed candles are kept: {closed_starts:?}"
+    );
+    assert_eq!(batch.gaps.len(), 1, "the dropped time is marked");
+    assert_eq!(
+        (batch.gaps[0].from_ms, batch.gaps[0].to_ms),
+        (T0 + 2_000, T0 + 6_000)
+    );
 }
 
 proptest! {

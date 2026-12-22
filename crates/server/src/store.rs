@@ -26,6 +26,20 @@ pub struct Store {
     pool: PgPool,
 }
 
+impl StoreError {
+    /// True when retrying can never help: the database refused the data (bad value, constraint,
+    /// too big a number), as opposed to being away or slow.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            StoreError::Db(sqlx::Error::Database(e)) => e
+                .code()
+                .is_some_and(|c| c.starts_with("22") || c.starts_with("23")),
+            StoreError::Data(_) => true,
+            _ => false,
+        }
+    }
+}
+
 impl Store {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()

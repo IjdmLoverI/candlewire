@@ -33,6 +33,7 @@ pub struct Metrics {
     pub write_errors: Counter,
     pub rejected_future: Counter,
     pub late_dropped: Counter,
+    pub rows_refused: Counter,
     pub ws_lagged: Counter,
     pub ws_closed_slow: Counter,
 }
@@ -45,7 +46,7 @@ pub fn get() -> &'static Metrics {
 /// The counters as Prometheus text.
 pub fn render() -> String {
     let m = get();
-    let rows: [(&str, &str, u64); 13] = [
+    let rows: [(&str, &str, u64); 14] = [
         (
             "candlewire_trades_total",
             "Trades used to build candles.",
@@ -100,6 +101,11 @@ pub fn render() -> String {
             "candlewire_late_dropped_total",
             "Candles that lost a trade because it arrived too late.",
             m.late_dropped.get(),
+        ),
+        (
+            "candlewire_rows_refused_total",
+            "Rows the database refused for good and the writer dropped.",
+            m.rows_refused.get(),
         ),
         (
             "candlewire_ws_lagged_total",

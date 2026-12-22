@@ -73,6 +73,42 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// Cuts the batch into batches of one row each (used to find the row the database refuses).
+    pub fn into_singles(self) -> Vec<Batch> {
+        let mut out = Vec::new();
+        for c in self.candles {
+            out.push(Batch {
+                candles: vec![c],
+                ..Batch::default()
+            });
+        }
+        for g in self.gaps {
+            out.push(Batch {
+                gaps: vec![g],
+                ..Batch::default()
+            });
+        }
+        for s in self.states {
+            out.push(Batch {
+                states: vec![s],
+                ..Batch::default()
+            });
+        }
+        for a in self.alive {
+            out.push(Batch {
+                alive: vec![a],
+                ..Batch::default()
+            });
+        }
+        for i in self.incomplete {
+            out.push(Batch {
+                incomplete: vec![i],
+                ..Batch::default()
+            });
+        }
+        out
+    }
+
     pub fn is_empty(&self) -> bool {
         self.candles.is_empty()
             && self.gaps.is_empty()
@@ -115,18 +151,39 @@ impl Batch {
         self.incomplete = marks.into_iter().collect();
     }
 
-    /// Drops the oldest closed candles when more than `max` are waiting (the database has been away for long).
+    /// Keeps at most about `max` candles when the database has been away for long: all open candles
+    /// first, then the newest closed ones. The oldest closed candles are dropped, and a gap row per
+    /// series says which time is missing, so it cannot be mistaken for a quiet market.
     pub fn trim(&mut self, max: usize) {
-        if self.candles.len() > max {
-            self.candles
-                .sort_by_key(|c| (!c.closed, std::cmp::Reverse(c.candle.open_ms)));
-            let dropped = self.candles.len() - max;
-            self.candles.truncate(max);
-            error!(
-                dropped,
-                "the database is away for too long; the oldest waiting candles were dropped"
-            );
+        if self.candles.len() <= max {
+            return;
         }
+        let (open, mut closed): (Vec<ExCandle>, Vec<ExCandle>) =
+            self.candles.drain(..).partition(|c| !c.closed);
+        closed.sort_by_key(|c| std::cmp::Reverse(c.candle.open_ms));
+        let keep = max.saturating_sub(open.len()).min(closed.len());
+        let dropped = closed.split_off(keep);
+        let mut spans: HashMap<SeriesKey, (i64, i64)> = HashMap::new();
+        for c in &dropped {
+            let end = c.candle.open_ms + c.candle.interval.millis();
+            let span = spans
+                .entry((c.exchange.clone(), c.candle.symbol.clone()))
+                .or_insert((c.candle.open_ms, end));
+            span.0 = span.0.min(c.candle.open_ms);
+            span.1 = span.1.max(end);
+        }
+        for ((exchange, symbol), (from_ms, to_ms)) in spans {
+            self.gaps.push(GapRow {
+                exchange,
+                symbol,
+                from_ms,
+                to_ms,
+                reason: "candles dropped: the database was away for too long".into(),
+            });
+        }
+        error!(dropped = dropped.len(), "the database is away for too long; the oldest closed candles were dropped and marked as gaps");
+        self.candles = open;
+        self.candles.extend(closed);
     }
 }
 
@@ -519,7 +576,15 @@ impl Engine {
     }
 }
 
-type SinkFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+/// Why a write failed. A temporary error (the database is away or slow) is worth retrying. A permanent
+/// one (the database refuses the data itself) never succeeds, however often it is retried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkError {
+    Temporary(String),
+    Permanent(String),
+}
+
+type SinkFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>>;
 
 /// Where batches go. The real one is [`Store`]; tests use one that can fail and stall.
 pub trait BatchSink: Send + Sync {
@@ -528,7 +593,15 @@ pub trait BatchSink: Send + Sync {
 
 impl BatchSink for Store {
     fn write<'a>(&'a self, batch: &'a Batch) -> SinkFuture<'a> {
-        Box::pin(async move { self.write_batch(batch).await.map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            self.write_batch(batch).await.map_err(|e| {
+                if e.is_permanent() {
+                    SinkError::Permanent(e.to_string())
+                } else {
+                    SinkError::Temporary(e.to_string())
+                }
+            })
+        })
     }
 }
 
@@ -554,20 +627,26 @@ impl Default for WriterConfig {
 const MAX_WAITING_CANDLES: usize = 200_000;
 
 /// Writes batches one at a time. A failed or slow write is retried while the engine keeps running.
-/// Returns `false` if the very last batch could not be written.
+/// A permanent error is not retried: the batch is cut into single rows, the rows the database
+/// refuses are logged and counted and dropped, and everything else goes in.
+/// Returns `false` if the last batch could not be written, or if any row had to be dropped.
 pub async fn run_writer(
     sink: Arc<dyn BatchSink>,
     mut rx: mpsc::Receiver<Batch>,
     cfg: WriterConfig,
 ) -> bool {
+    let mut refused_any = false;
     while let Some(batch) = rx.recv().await {
         let mut attempts_after_close = 0;
         loop {
             match timeout(cfg.write_timeout, sink.write(&batch)).await {
-                Ok(Ok(())) => {
+                Ok(Ok(())) => break,
+                Ok(Err(SinkError::Permanent(e))) => {
+                    warn!(error = %e, "the database refuses part of a batch; writing it row by row");
+                    refused_any |= write_row_by_row(&*sink, batch, cfg).await;
                     break;
                 }
-                Ok(Err(e)) => warn!(error = %e, "database write failed"),
+                Ok(Err(SinkError::Temporary(e))) => warn!(error = %e, "database write failed"),
                 Err(_) => warn!(timeout = ?cfg.write_timeout, "database write timed out"),
             }
             metrics::get().write_errors.inc();
@@ -581,7 +660,37 @@ pub async fn run_writer(
             tokio::time::sleep(cfg.retry_pause).await;
         }
     }
-    true
+    !refused_any
+}
+
+/// Writes each row of a batch on its own. Returns true if any row was refused for good.
+async fn write_row_by_row(sink: &dyn BatchSink, batch: Batch, cfg: WriterConfig) -> bool {
+    let mut refused = false;
+    for single in batch.into_singles() {
+        let mut tries = 0;
+        loop {
+            match timeout(cfg.write_timeout, sink.write(&single)).await {
+                Ok(Ok(())) => break,
+                Ok(Err(SinkError::Permanent(e))) => {
+                    metrics::get().rows_refused.inc();
+                    error!(error = %e, row = ?single, "a row was refused by the database and dropped");
+                    refused = true;
+                    break;
+                }
+                _ => {
+                    tries += 1;
+                    if tries >= 5 {
+                        metrics::get().rows_refused.inc();
+                        error!(row = ?single, "a row could not be written after several tries and was dropped");
+                        refused = true;
+                        break;
+                    }
+                    tokio::time::sleep(cfg.retry_pause).await;
+                }
+            }
+        }
+    }
+    refused
 }
 
 /// Runs the engine until the feed channel closes, then writes a last batch through the writer.
