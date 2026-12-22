@@ -414,6 +414,35 @@ impl Engine {
     pub fn on_event_at(&mut self, event: FeedEvent, wall_ms: i64) {
         match event {
             FeedEvent::Trade { exchange, trade } => self.on_trade(exchange, trade, wall_ms),
+            FeedEvent::Subscribed { exchange, symbol } => {
+                if let Some(status) = &self.status {
+                    status.subscribed(&exchange, &symbol);
+                }
+            }
+            FeedEvent::SourceError { exchange, text } => {
+                metrics::get().source_errors.inc();
+                if let Some(status) = &self.status {
+                    status.error(&exchange, &text);
+                }
+            }
+            FeedEvent::Missed {
+                exchange,
+                symbol,
+                count,
+                from_ms,
+                to_ms,
+            } => {
+                metrics::get().missed_trades.add(count);
+                metrics::get().gaps.inc();
+                warn!(%exchange, %symbol, count, "the exchange skipped trades (seen by its heartbeat)");
+                self.gaps.push(GapRow {
+                    exchange,
+                    symbol,
+                    from_ms,
+                    to_ms,
+                    reason: format!("{count} trades missed"),
+                });
+            }
             FeedEvent::Disconnected {
                 exchange,
                 symbols,

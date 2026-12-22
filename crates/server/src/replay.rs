@@ -113,7 +113,9 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
     info!(symbols = ?cfg.symbols, rate = cfg.trades_per_sec, "replay: generated trades, not real prices");
     let mut rng = Rng::new(cfg.seed);
     let mut prices: Vec<i64> = cfg.symbols.iter().map(|s| base_cents(s)).collect();
-    let mut next_id = u64::try_from(now_ms()).unwrap_or(1);
+    // Ids carry the start time of this run, so a restart never reuses an id.
+    let run = now_ms();
+    let mut next_id: u64 = 0;
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let per_tick = (cfg.trades_per_sec / 10).max(1);
@@ -131,7 +133,7 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
                 next_id += 1;
                 let trade = Trade {
                     symbol: symbol.clone(),
-                    id: next_id.to_string(),
+                    id: format!("{run}-{next_id}"),
                     ts_ms: now - i64::from(per_tick - 1 - k) * 100 / i64::from(per_tick),
                     price: Decimal::new(cents, 2),
                     qty: Decimal::new(i64::try_from(rng.below(500) + 1).unwrap_or(1), 3),
@@ -171,6 +173,7 @@ async fn run_file(text: &str, tx: mpsc::Sender<FeedEvent>, cancel: CancellationT
         trades = trades.len(),
         "replay: recorded trades, not real-time prices"
     );
+    let run = now_ms();
     let mut round: i64 = 0;
     loop {
         let offset = now_ms() - first;
@@ -185,7 +188,7 @@ async fn run_file(text: &str, tx: mpsc::Sender<FeedEvent>, cancel: CancellationT
             }
             let mut trade = t.clone();
             trade.ts_ms = due;
-            trade.id = format!("{}-{}", round, t.id);
+            trade.id = format!("{run}-{round}-{}", t.id);
             if tx
                 .send(FeedEvent::Trade {
                     exchange: EXCHANGE.into(),

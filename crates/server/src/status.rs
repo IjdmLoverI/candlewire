@@ -11,6 +11,10 @@ pub struct SourceInfo {
     pub last_trade_ms: Option<i64>,
     pub last_change_ms: i64,
     pub reconnects: u64,
+    /// Symbols the exchange has accepted.
+    pub subscribed: Vec<String>,
+    /// The last error the exchange reported, for example a symbol it does not know.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -40,7 +44,21 @@ impl Status {
             s.connected = false;
             s.last_change_ms = at_ms;
             s.reconnects += 1;
+            s.subscribed.clear();
         });
+    }
+
+    pub fn subscribed(&self, source: &str, symbol: &str) {
+        self.with(|m| {
+            let s = m.entry(source.to_owned()).or_default();
+            if !s.subscribed.iter().any(|x| x == symbol) {
+                s.subscribed.push(symbol.to_owned());
+            }
+        });
+    }
+
+    pub fn error(&self, source: &str, text: &str) {
+        self.with(|m| m.entry(source.to_owned()).or_default().error = Some(text.to_owned()));
     }
 
     pub fn trade(&self, source: &str, ts_ms: i64) {

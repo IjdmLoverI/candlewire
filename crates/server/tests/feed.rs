@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use candlewire_server::exchange::Kraken;
+use candlewire_server::exchange::{Coinbase, Kraken};
 use candlewire_server::feed::{run_feed, FeedConfig, FeedEvent};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -136,6 +136,7 @@ async fn a_dropped_connection_reconnects_and_reports_an_honest_gap() {
             FeedEvent::Trade { .. } => "trade",
             FeedEvent::Connected { .. } => "connected",
             FeedEvent::Disconnected { .. } => "disconnected",
+            _ => "other",
         })
         .collect();
     assert_eq!(
@@ -230,4 +231,69 @@ async fn cancelling_stops_the_feed_even_while_connecting() {
         .await
         .expect("feed did not stop")
         .unwrap();
+}
+
+const CB_M1: &str = r#"{"type":"match","trade_id":1,"time":"2025-01-01T00:00:01.000000Z","product_id":"BTC-USD","size":"1","price":"100","side":"sell"}"#;
+const CB_M2: &str = r#"{"type":"match","trade_id":2,"time":"2025-01-01T00:00:02.000000Z","product_id":"BTC-USD","size":"1","price":"101","side":"sell"}"#;
+const CB_HB_OK: &str = r#"{"type":"heartbeat","sequence":9,"last_trade_id":2,"product_id":"BTC-USD","time":"2025-01-01T00:00:03.000000Z"}"#;
+const CB_HB_SKIP: &str = r#"{"type":"heartbeat","sequence":10,"last_trade_id":6,"product_id":"BTC-USD","time":"2025-01-01T00:00:04.000000Z"}"#;
+const KR_ACK: &str = r#"{"method":"subscribe","result":{"channel":"trade","snapshot":true,"symbol":"BTC/USD"},"success":true}"#;
+const KR_ERR: &str =
+    r#"{"error":"Currency pair not supported XXX/USD","method":"subscribe","success":false}"#;
+
+#[tokio::test]
+async fn a_heartbeat_with_a_higher_trade_id_reports_missed_trades() {
+    let url = fake_exchange(vec![Behaviour::FramesThenClose(&[
+        CB_M1, CB_M2, CB_HB_OK, CB_HB_SKIP,
+    ])])
+    .await;
+    let (tx, mut rx) = mpsc::channel(100);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(run_feed(
+        Arc::new(Coinbase),
+        config(url),
+        tx,
+        cancel.clone(),
+    ));
+    let events = collect_until(&mut rx, |e| {
+        e.iter().any(|x| matches!(x, FeedEvent::Missed { .. }))
+    })
+    .await;
+    cancel.cancel();
+    task.await.unwrap();
+    let missed: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let FeedEvent::Missed { count, symbol, .. } = e {
+                Some((*count, symbol.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        missed,
+        [(4, "BTC/USD".to_owned())],
+        "ids 3 to 6 are missing; the heartbeat with id 2 is fine"
+    );
+}
+
+#[tokio::test]
+async fn acknowledgements_and_exchange_errors_become_events() {
+    let url = fake_exchange(vec![Behaviour::FramesThenClose(&[KR_ACK, KR_ERR])]).await;
+    let (tx, mut rx) = mpsc::channel(100);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(run_feed(Arc::new(Kraken), config(url), tx, cancel.clone()));
+    let events = collect_until(&mut rx, |e| {
+        e.iter().any(|x| matches!(x, FeedEvent::SourceError { .. }))
+    })
+    .await;
+    cancel.cancel();
+    task.await.unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, FeedEvent::Subscribed { symbol, .. } if symbol == "BTC/USD")));
+    assert!(events.iter().any(
+        |e| matches!(e, FeedEvent::SourceError { text, .. } if text.contains("not supported"))
+    ));
 }

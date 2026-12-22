@@ -32,6 +32,24 @@ pub enum FeedEvent {
         at_ms: i64,
     },
     /// The connection is gone. `at_ms` is when the last frame arrived, so it is when the data stopped.
+    /// The exchange accepted the subscription for one symbol.
+    Subscribed {
+        exchange: String,
+        symbol: String,
+    },
+    /// The exchange said something is wrong, for example a symbol it does not know. Retrying will not fix it.
+    SourceError {
+        exchange: String,
+        text: String,
+    },
+    /// A heartbeat showed that trades were skipped: `count` ids between the last trade read and the heartbeat.
+    Missed {
+        exchange: String,
+        symbol: String,
+        count: u64,
+        from_ms: i64,
+        to_ms: i64,
+    },
     Disconnected {
         exchange: String,
         symbols: Vec<String>,
@@ -201,6 +219,9 @@ async fn read_loop(
     let mut bad_in_a_row: u32 = 0;
     let mut last_frame_ms = lost_at.unwrap_or_else(now_ms);
     let mut got_first = false;
+    // Last trade id read per symbol with its time, to compare with exchange heartbeats.
+    let mut last_ids: std::collections::HashMap<String, (u64, i64)> =
+        std::collections::HashMap::new();
     loop {
         let next = tokio::select! {
             () = cancel.cancelled() => return End::Cancelled,
@@ -242,18 +263,51 @@ async fn read_loop(
                             return End::Cancelled;
                         }
                     }
-                    if let Message::Trades(trades) = message {
-                        for trade in trades {
-                            if tx
-                                .send(FeedEvent::Trade {
+                    let events: Vec<FeedEvent> = match message {
+                        Message::Trades(trades) => {
+                            for t in &trades {
+                                if let Ok(id) = t.id.parse::<u64>() {
+                                    let seen =
+                                        last_ids.entry(t.symbol.clone()).or_insert((id, t.ts_ms));
+                                    if id >= seen.0 {
+                                        *seen = (id, t.ts_ms);
+                                    }
+                                }
+                            }
+                            trades
+                                .into_iter()
+                                .map(|trade| FeedEvent::Trade {
                                     exchange: name.to_owned(),
                                     trade,
                                 })
-                                .await
-                                .is_err()
-                            {
-                                return End::Cancelled;
+                                .collect()
+                        }
+                        Message::Subscribed(symbol) => vec![FeedEvent::Subscribed {
+                            exchange: name.to_owned(),
+                            symbol,
+                        }],
+                        Message::Heartbeat {
+                            symbol,
+                            last_trade_id,
+                        } => match last_ids.get_mut(&symbol) {
+                            Some(seen) if last_trade_id > seen.0 => {
+                                let event = FeedEvent::Missed {
+                                    exchange: name.to_owned(),
+                                    symbol,
+                                    count: last_trade_id - seen.0,
+                                    from_ms: seen.1,
+                                    to_ms: now,
+                                };
+                                *seen = (last_trade_id, now);
+                                vec![event]
                             }
+                            _ => Vec::new(),
+                        },
+                        Message::Alive => Vec::new(),
+                    };
+                    for event in events {
+                        if tx.send(event).await.is_err() {
+                            return End::Cancelled;
                         }
                     }
                 }
@@ -262,6 +316,13 @@ async fn read_loop(
                     crate::metrics::get().parse_errors.inc();
                     if let crate::exchange::ParseError::Exchange(text) = &e {
                         warn!(exchange = %name, error = %text, "the exchange reported an error");
+                        let event = FeedEvent::SourceError {
+                            exchange: name.to_owned(),
+                            text: text.clone(),
+                        };
+                        if tx.send(event).await.is_err() {
+                            return End::Cancelled;
+                        }
                     } else {
                         debug!(exchange = %name, error = %e, "unreadable frame");
                     }

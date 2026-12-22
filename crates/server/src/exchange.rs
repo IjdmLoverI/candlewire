@@ -18,8 +18,12 @@ use time::OffsetDateTime;
 pub enum Message {
     /// Trades, oldest first. May be several in one frame.
     Trades(Vec<Trade>),
-    /// A heartbeat, acknowledgement or status frame. Shows the connection is alive.
+    /// A status frame or other frame that shows the connection is alive.
     Alive,
+    /// The exchange accepted the subscription for this symbol.
+    Subscribed(String),
+    /// A heartbeat that carries the last trade id of a symbol, so missed trades can be seen.
+    Heartbeat { symbol: String, last_trade_id: u64 },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -81,8 +85,14 @@ struct KrakenFrame<'a> {
     method: Option<&'a str>,
     success: Option<bool>,
     error: Option<String>,
+    result: Option<KrakenResult>,
     #[serde(borrow)]
     data: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct KrakenResult {
+    symbol: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +131,12 @@ impl Exchange for Kraken {
                 frame.error.unwrap_or_else(|| "unknown".into()),
             ));
         }
+        if frame.method == Some("subscribe") {
+            return Ok(match frame.result.and_then(|r| r.symbol) {
+                Some(symbol) => Message::Subscribed(symbol),
+                None => Message::Alive,
+            });
+        }
         if frame.channel != Some("trade") || frame.method.is_some() {
             return Ok(Message::Alive);
         }
@@ -156,6 +172,7 @@ struct CoinbaseFrame<'a> {
     message: Option<String>,
     reason: Option<String>,
     trade_id: Option<u64>,
+    last_trade_id: Option<u64>,
     time: Option<&'a str>,
     product_id: Option<&'a str>,
     #[serde(borrow)]
@@ -211,6 +228,14 @@ impl Exchange for Coinbase {
                     }),
                 }]))
             }
+            "subscriptions" => Ok(Message::Alive),
+            "heartbeat" => Ok(match (f.product_id, f.last_trade_id) {
+                (Some(product), Some(last_trade_id)) => Message::Heartbeat {
+                    symbol: product.replace('-', "/"),
+                    last_trade_id,
+                },
+                _ => Message::Alive,
+            }),
             _ => Ok(Message::Alive),
         }
     }

@@ -1,0 +1,115 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::IpAddr;
+
+use candlewire_server::alerts::{check_webhook_shape, is_public_ip, resolve_public, AlertError};
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn private_and_special_addresses_are_not_public() {
+    for s in [
+        "127.0.0.1",
+        "127.8.8.8",
+        "10.0.0.5",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "100.64.0.1",
+        "100.127.255.255",
+        "224.0.0.1",
+        "255.255.255.255",
+        "198.18.0.1",
+        "192.0.2.1",
+        "198.51.100.7",
+        "203.0.113.9",
+        "240.0.0.1",
+        "192.0.0.8",
+        "::1",
+        "::",
+        "fe80::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.1.2.3",
+        "::ffff:169.254.169.254",
+        "64:ff9b::7f00:1",
+        "2002:7f00:1::1",
+        "2001:db8::1",
+    ] {
+        assert!(!is_public_ip(ip(s)), "{s} must not be reachable");
+    }
+}
+
+#[test]
+fn ordinary_public_addresses_are_allowed() {
+    for s in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "93.184.216.34",
+        "172.32.0.1",
+        "100.128.0.1",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(is_public_ip(ip(s)), "{s} is public");
+    }
+}
+
+#[test]
+fn webhook_addresses_are_checked_for_shape() {
+    for bad in [
+        "ftp://example.com/x",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://user:pass@example.com/",
+        "http://localhost/hook",
+        "http://app.localhost/hook",
+        "http://printer.local/x",
+        "http://metadata.internal/x",
+        "http://127.0.0.1:8080/",
+        "http://[::1]/",
+        "http://10.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:192.168.0.1]/",
+        "not a url",
+        "",
+    ] {
+        assert!(
+            matches!(check_webhook_shape(bad), Err(AlertError::BadUrl(_))),
+            "{bad:?} must be refused"
+        );
+    }
+    assert!(check_webhook_shape("https://hooks.example.com/abc?x=1").is_ok());
+    assert!(
+        check_webhook_shape(&format!("https://example.com/{}", "a".repeat(400))).is_err(),
+        "too long"
+    );
+}
+
+#[tokio::test]
+async fn resolving_a_private_literal_is_refused_and_a_public_literal_passes() {
+    let private = check_webhook_shape("http://8.8.8.8/").unwrap();
+    assert!(resolve_public(&private).await.is_ok());
+    // A name that points to a private address is refused at resolve time. `localhost` is already refused by shape,
+    // so use the literal forms that bypass the shape check through a decimal or hex spelling.
+    for text in [
+        "http://2130706433/",
+        "http://0x7f.0.0.1/",
+        "http://017700000001/",
+        "http://127.1/",
+    ] {
+        match check_webhook_shape(text) {
+            Err(_) => {}
+            Ok(url) => assert!(
+                resolve_public(&url).await.is_err(),
+                "{text} must not resolve to a public address"
+            ),
+        }
+    }
+}

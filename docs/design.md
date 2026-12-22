@@ -18,7 +18,7 @@ The core takes time as an argument and never reads a clock. Live feed, replay an
 2. Open is the earliest trade of the candle, close the latest, by (timestamp, arrival order). Trades may arrive in any order inside the allowance.
 3. The builder clock is the newest trade time seen, or a time passed to `close_due`. A candle closes when `end + lateness <= clock` (default lateness 2 s).
 4. Lateness is judged per candle length. A trade too late for its 1-second candle still goes into its 1-minute candle if that one is open. What could not be filled is reported (`Outcome::lost`) and the stored candle is marked `incomplete`.
-5. A trade for a closed candle is `Late`, a repeated trade id is a `Duplicate` (last 10,000 ids kept), a bad value is `Invalid`. Every rejection is counted in a metric.
+5. A trade for a closed candle is `Late`, a repeated trade id is a `Duplicate` (last 1,000 ids kept), a bad value is `Invalid`. Every rejection is counted in a metric.
 6. A quiet interval makes no candle. Gaps stay gaps.
 7. A snapshot holds the open candles, the recent trade ids and the clock. After a restore the same rules apply as if the process never stopped. Trades are matched by exchange trade id, not by time, so many trades on one millisecond are safe.
 
@@ -43,7 +43,7 @@ The engine never waits for the database. It hands a merged batch to a writer tas
 
 * Clean stop (SIGTERM from `docker stop`, or Ctrl-C): the feeds stop, the engine drains its queue and writes a final batch with every open candle and state. Nothing is lost. If that last write fails the process exits with code 2.
 * Crash (kill -9, power loss): the database holds everything up to the last committed batch (a batch is handed over every second, or earlier when 500 candles changed). Trades received after that, about one second, are lost unless the exchange sends them again. Kraken's snapshot of the last 50 trades does that; they are matched by trade id against the saved ids, so the hole is filled without doubling. A gap row records the stop.
-* The state saved with each batch holds the last 10,000 trade ids per symbol, which is about 110 KB of JSON per symbol and per second while trades arrive. This is a known cost; see the report.
+* The state saved with each batch holds the last 1,000 trade ids per symbol (about 11 KB of JSON). That is far more than the 50 trades Kraken repeats, and covers the lateness allowance at the trade rates of the demo. A busier symbol would need a larger window or a compact form.
 
 ## What is tested
 

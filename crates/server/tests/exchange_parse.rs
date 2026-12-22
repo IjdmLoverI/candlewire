@@ -47,7 +47,10 @@ fn kraken_batch_is_sorted_and_reads_small_and_exponent_numbers() {
 
 #[test]
 fn kraken_other_frames_are_alive_and_errors_are_errors() {
-    assert_eq!(Kraken.parse(KRAKEN_ACK).unwrap(), Message::Alive);
+    assert_eq!(
+        Kraken.parse(KRAKEN_ACK).unwrap(),
+        Message::Subscribed("MATIC/USD".into())
+    );
     assert_eq!(Kraken.parse(KRAKEN_STATUS).unwrap(), Message::Alive);
     assert_eq!(
         Kraken.parse(r#"{"channel":"heartbeat"}"#).unwrap(),
@@ -79,7 +82,13 @@ fn coinbase_match_uses_common_symbol_and_taker_side() {
     assert_eq!(t[0].qty, dec!(5.23512));
     // The feed gives the maker side ("sell"), so the taker bought.
     assert_eq!(t[0].side, Some(Side::Buy));
-    assert_eq!(Coinbase.parse(COINBASE_HEARTBEAT).unwrap(), Message::Alive);
+    assert_eq!(
+        Coinbase.parse(COINBASE_HEARTBEAT).unwrap(),
+        Message::Heartbeat {
+            symbol: "BTC/USD".into(),
+            last_trade_id: 20
+        }
+    );
 }
 
 #[test]

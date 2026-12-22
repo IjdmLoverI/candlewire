@@ -18,7 +18,7 @@ impl Default for BuilderConfig {
     fn default() -> Self {
         Self {
             lateness_ms: 2_000,
-            dedupe_window: 10_000,
+            dedupe_window: 1_000,
         }
     }
 }
