@@ -363,3 +363,48 @@ fn a_restored_clock_can_be_pulled_back() {
         None
     );
 }
+
+#[test]
+fn a_candle_that_was_closed_is_not_opened_again_after_the_clock_is_pulled_back() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    let closed = b
+        .on_trade(&trade("2", T0 + 5_000, dec!(11), dec!(1)))
+        .closed;
+    assert!(closed
+        .iter()
+        .any(|c| c.interval == Interval::Second && c.open_ms == T0));
+    b.pull_clock_back(T0 + 200); // the clock was wrong and is corrected
+    let again = b.on_trade(&trade("3", T0 + 300, dec!(9), dec!(1)));
+    // The second T0 was closed and stored. It must not start again from this one trade.
+    assert!(again
+        .updated
+        .iter()
+        .all(|c| !(c.interval == Interval::Second && c.open_ms == T0)));
+    assert_eq!(again.lost, vec![(Interval::Second, T0)]);
+    // The minute is still open and takes the trade; later seconds work as usual.
+    assert!(again
+        .updated
+        .iter()
+        .any(|c| c.interval == Interval::Minute && c.trades == 3));
+    let next = b.on_trade(&trade("4", T0 + 5_500, dec!(12), dec!(1)));
+    assert!(next.rejected.is_none());
+}
+
+#[test]
+fn the_closed_marks_survive_a_restart() {
+    let mut first = builder();
+    first.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    first.on_trade(&trade("2", T0 + 5_000, dec!(11), dec!(1)));
+    let snap: Snapshot =
+        serde_json::from_str(&serde_json::to_string(&first.snapshot()).unwrap()).unwrap();
+    assert!(!snap.closed_through.is_empty());
+    let mut second = CandleBuilder::restore("BTC/USD", BuilderConfig::default(), snap);
+    second.pull_clock_back(T0);
+    assert_eq!(
+        second
+            .on_trade(&trade("3", T0 + 300, dec!(9), dec!(1)))
+            .lost,
+        vec![(Interval::Second, T0)]
+    );
+}

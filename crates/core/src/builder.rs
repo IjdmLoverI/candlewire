@@ -55,6 +55,10 @@ pub struct Snapshot {
     pub recent_ids: Vec<String>,
     /// The builder clock. Candles older than this (plus the allowance) are closed and stay closed.
     pub clock_ms: Option<i64>,
+    /// For each candle length, the start of the newest candle that was closed. A closed candle is never
+    /// opened again, even if the clock is pulled back.
+    #[serde(default)]
+    pub closed_through: Vec<(Interval, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +92,7 @@ pub struct CandleBuilder {
     seen_order: VecDeque<String>,
     clock_ms: i64,
     seq: u64,
+    closed_through: BTreeMap<Interval, i64>,
 }
 
 impl CandleBuilder {
@@ -100,6 +105,7 @@ impl CandleBuilder {
             seen_order: VecDeque::new(),
             clock_ms: i64::MIN,
             seq: 0,
+            closed_through: BTreeMap::new(),
         }
     }
 
@@ -126,6 +132,9 @@ impl CandleBuilder {
         for id in &snapshot.recent_ids {
             builder.remember(id);
         }
+        for (interval, start) in &snapshot.closed_through {
+            builder.closed_through.insert(*interval, *start);
+        }
         builder
     }
 
@@ -134,6 +143,15 @@ impl CandleBuilder {
     pub fn clamp_clock(&mut self, max_ms: i64) {
         if self.clock_ms != i64::MIN {
             self.clock_ms = self.clock_ms.min(max_ms);
+        }
+    }
+
+    /// Moves the clock back to `to_ms` if it is ahead of it. Used when the feed turned out to be behind
+    /// the clock (the clock ran ahead of the trades). Candles that were already closed stay closed:
+    /// trades for them are lost, not written over the stored candle.
+    pub fn pull_clock_back(&mut self, to_ms: i64) {
+        if self.clock_ms > to_ms {
+            self.clock_ms = to_ms;
         }
     }
 
@@ -147,6 +165,7 @@ impl CandleBuilder {
             candles: self.open.values().map(|o| o.candle.clone()).collect(),
             recent_ids: self.seen_order.iter().cloned().collect(),
             clock_ms: (self.clock_ms != i64::MIN).then_some(self.clock_ms),
+            closed_through: self.closed_through.iter().map(|(i, s)| (*i, *s)).collect(),
         }
     }
 
@@ -169,7 +188,11 @@ impl CandleBuilder {
         let mut usable: Vec<Interval> = Vec::new();
         for interval in Interval::ALL {
             let start = interval.bucket_start(trade.ts_ms);
-            if start + interval.millis() + self.cfg.lateness_ms <= self.clock_ms {
+            let already_closed = self
+                .closed_through
+                .get(&interval)
+                .is_some_and(|c| start <= *c);
+            if already_closed || start + interval.millis() + self.cfg.lateness_ms <= self.clock_ms {
                 out.lost.push((interval, start));
                 continue;
             }
@@ -253,6 +276,10 @@ impl CandleBuilder {
             .map(|o| o.candle)
             .collect();
         closed.sort_by_key(|c| (c.open_ms, c.interval));
+        for c in &closed {
+            let slot = self.closed_through.entry(c.interval).or_insert(c.open_ms);
+            *slot = (*slot).max(c.open_ms);
+        }
         closed
     }
 
