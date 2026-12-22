@@ -1,0 +1,242 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use candlewire_core::{BuilderConfig, Candle, CandleBuilder, Interval, Rejected, Snapshot, Trade};
+use proptest::prelude::*;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+
+const T0: i64 = 1_700_000_040_000; // a whole minute
+
+fn trade(id: &str, ts_ms: i64, price: Decimal, qty: Decimal) -> Trade {
+    Trade {
+        symbol: "BTC/USD".into(),
+        id: id.into(),
+        ts_ms,
+        price,
+        qty,
+        side: None,
+    }
+}
+
+fn builder() -> CandleBuilder {
+    CandleBuilder::new("BTC/USD", BuilderConfig::default())
+}
+
+fn find(candles: &[Candle], interval: Interval, open_ms: i64) -> &Candle {
+    candles
+        .iter()
+        .find(|c| c.interval == interval && c.open_ms == open_ms)
+        .expect("candle")
+}
+
+#[test]
+fn builds_ohlcv_for_both_intervals() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(100.5), dec!(1)));
+    b.on_trade(&trade("2", T0 + 200, dec!(101), dec!(0.5)));
+    b.on_trade(&trade("3", T0 + 300, dec!(99), dec!(2)));
+    let out = b.on_trade(&trade("4", T0 + 900, dec!(100), dec!(0.25)));
+    let s = find(&out.updated, Interval::Second, T0);
+    assert_eq!(
+        (s.open, s.high, s.low, s.close),
+        (dec!(100.5), dec!(101), dec!(99), dec!(100))
+    );
+    assert_eq!(s.volume, dec!(3.75));
+    assert_eq!(s.trades, 4);
+    let m = find(&out.updated, Interval::Minute, T0);
+    assert_eq!(m.trades, 4);
+}
+
+#[test]
+fn out_of_order_trades_inside_the_allowance_give_the_same_candle() {
+    let mut ordered = builder();
+    let mut shuffled = builder();
+    let trades = [
+        trade("1", T0 + 100, dec!(10), dec!(1)),
+        trade("2", T0 + 400, dec!(12), dec!(1)),
+        trade("3", T0 + 700, dec!(11), dec!(1)),
+    ];
+    for t in &trades {
+        ordered.on_trade(t);
+    }
+    for i in [2, 0, 1] {
+        shuffled.on_trade(&trades[i]);
+    }
+    assert_eq!(ordered.snapshot(), shuffled.snapshot());
+    let snap = ordered.snapshot();
+    let s = find(&snap.candles, Interval::Second, T0);
+    assert_eq!((s.open, s.close), (dec!(10), dec!(11)));
+}
+
+#[test]
+fn a_repeated_trade_id_is_dropped() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    let out = b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    assert_eq!(out.rejected, Some(Rejected::Duplicate));
+    assert_eq!(b.snapshot().candles[0].trades, 1);
+}
+
+#[test]
+fn a_late_trade_is_accepted_inside_the_allowance_and_rejected_after_it() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 500, dec!(10), dec!(1)));
+    // Clock T0+2500: second [T0, T0+1000) ends at +1000, allowance 2000, so it closes at +3000.
+    b.on_trade(&trade("2", T0 + 2_500, dec!(11), dec!(1)));
+    let late = b.on_trade(&trade("3", T0 + 900, dec!(9), dec!(1)));
+    assert_eq!(late.rejected, None);
+    let closed = b
+        .on_trade(&trade("4", T0 + 3_100, dec!(12), dec!(1)))
+        .closed;
+    let first = find(&closed, Interval::Second, T0);
+    assert_eq!(first.low, dec!(9));
+    assert_eq!(first.trades, 2);
+    let too_late = b.on_trade(&trade("5", T0 + 800, dec!(8), dec!(1)));
+    assert_eq!(too_late.rejected, Some(Rejected::Late));
+}
+
+#[test]
+fn quiet_intervals_make_no_candles() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    let out = b.on_trade(&trade("2", T0 + 10_100, dec!(11), dec!(1)));
+    let seconds: Vec<i64> = out
+        .closed
+        .iter()
+        .filter(|c| c.interval == Interval::Second)
+        .map(|c| c.open_ms)
+        .collect();
+    assert_eq!(seconds, vec![T0]);
+}
+
+#[test]
+fn close_due_closes_candles_of_a_quiet_market() {
+    let mut b = builder();
+    b.on_trade(&trade("1", T0 + 100, dec!(10), dec!(1)));
+    assert!(b.close_due(T0 + 2_999).is_empty());
+    let closed = b.close_due(T0 + 3_000);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].interval, Interval::Second);
+}
+
+#[test]
+fn bad_trades_are_rejected() {
+    let mut b = builder();
+    for t in [
+        trade("a", T0, dec!(0), dec!(1)),
+        trade("b", T0, dec!(-1), dec!(1)),
+        trade("c", T0, dec!(1), dec!(-1)),
+        trade("d", 0, dec!(1), dec!(1)),
+    ] {
+        assert_eq!(b.on_trade(&t).rejected, Some(Rejected::Invalid));
+    }
+    let mut other = trade("e", T0, dec!(1), dec!(1));
+    other.symbol = "ETH/USD".into();
+    assert_eq!(b.on_trade(&other).rejected, Some(Rejected::Invalid));
+    assert!(b.snapshot().candles.is_empty());
+}
+
+#[test]
+fn restart_continues_the_open_candle_without_loss_or_doubling() {
+    let trades = vec![
+        trade("1", T0 + 100, dec!(10), dec!(1)),
+        trade("2", T0 + 300, dec!(12), dec!(2)),
+        trade("3", T0 + 500, dec!(9), dec!(1)),
+        trade("4", T0 + 700, dec!(11), dec!(3)),
+        trade("5", T0 + 900, dec!(10.5), dec!(1)),
+    ];
+    let mut straight = builder();
+    for t in &trades {
+        straight.on_trade(t);
+    }
+    let mut first = builder();
+    for t in &trades[..3] {
+        first.on_trade(t);
+    }
+    let mut second = CandleBuilder::restore("BTC/USD", BuilderConfig::default(), first.snapshot());
+    // The feed repeats a trade from before the stop, then goes on.
+    assert_eq!(
+        second.on_trade(&trades[2]).rejected,
+        Some(Rejected::Replayed)
+    );
+    for t in &trades[3..] {
+        second.on_trade(t);
+    }
+    assert_eq!(second.snapshot(), straight.snapshot());
+}
+
+fn arb_trades() -> impl Strategy<Value = Vec<Trade>> {
+    prop::collection::vec((0i64..2_000, 1i64..100_000, 0i64..10_000), 1..40).prop_map(|rows| {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, (dt, price, qty))| {
+                trade(
+                    &i.to_string(),
+                    T0 + dt,
+                    Decimal::new(price, 2),
+                    Decimal::new(qty, 2),
+                )
+            })
+            .collect()
+    })
+}
+
+fn wide() -> BuilderConfig {
+    BuilderConfig {
+        lateness_ms: 10_000,
+        dedupe_window: 100,
+    }
+}
+
+proptest! {
+    #[test]
+    fn candle_values_are_consistent(trades in arb_trades()) {
+        let mut b = CandleBuilder::new("BTC/USD", wide());
+        for t in &trades { b.on_trade(t); }
+        for c in b.snapshot().candles {
+            prop_assert!(c.low <= c.open && c.open <= c.high);
+            prop_assert!(c.low <= c.close && c.close <= c.high);
+            let inside: Vec<&Trade> = trades.iter().filter(|t| c.interval.bucket_start(t.ts_ms) == c.open_ms).collect();
+            prop_assert_eq!(c.trades as usize, inside.len());
+            let volume: Decimal = inside.iter().map(|t| t.qty).sum();
+            prop_assert_eq!(c.volume, volume);
+            prop_assert_eq!(c.high, inside.iter().map(|t| t.price).max().unwrap());
+            prop_assert_eq!(c.low, inside.iter().map(|t| t.price).min().unwrap());
+        }
+    }
+
+    #[test]
+    fn arrival_order_inside_the_allowance_does_not_matter(trades in arb_trades(), seed in any::<u64>()) {
+        let mut sorted = trades.clone();
+        sorted.sort_by_key(|t| t.ts_ms);
+        let mut shuffled = trades.clone();
+        let n = shuffled.len();
+        let mut s = seed | 1;
+        for i in (1..n).rev() {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            shuffled.swap(i, (s % (i as u64 + 1)) as usize);
+        }
+        let mut a = CandleBuilder::new("BTC/USD", wide());
+        let mut b = CandleBuilder::new("BTC/USD", wide());
+        for t in &sorted { a.on_trade(t); }
+        for t in &shuffled { b.on_trade(t); }
+        // Open and close of equal timestamps may tie-break by arrival; compare what does not depend on it.
+        let strip = |s: Snapshot| s.candles.into_iter().map(|c| (c.interval, c.open_ms, c.high, c.low, c.volume, c.trades, c.first_ts_ms, c.last_ts_ms)).collect::<Vec<_>>();
+        prop_assert_eq!(strip(a.snapshot()), strip(b.snapshot()));
+    }
+
+    #[test]
+    fn a_restart_at_any_point_gives_the_same_candles(trades in arb_trades(), cut in 0usize..40) {
+        let mut sorted = trades.clone();
+        sorted.sort_by_key(|t| t.ts_ms);
+        sorted.dedup_by_key(|t| t.ts_ms); // one trade per millisecond keeps "newer than the restore" exact
+        let cut = cut.min(sorted.len());
+        let mut straight = CandleBuilder::new("BTC/USD", wide());
+        for t in &sorted { straight.on_trade(t); }
+        let mut first = CandleBuilder::new("BTC/USD", wide());
+        for t in &sorted[..cut] { first.on_trade(t); }
+        let mut second = CandleBuilder::restore("BTC/USD", wide(), first.snapshot());
+        for t in &sorted[cut..] { second.on_trade(t); }
+        prop_assert_eq!(second.snapshot(), straight.snapshot());
+    }
+}
