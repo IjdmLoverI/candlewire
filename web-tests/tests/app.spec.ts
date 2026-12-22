@@ -79,7 +79,7 @@ test("it is labelled as replay data and shows live updates", async ({ page }) =>
   await expect(page.locator("#chart canvas").first()).toBeVisible();
 });
 
-test("a price alert fires and shows up in the outbox", async ({ page }) => {
+test("a price alert fires and shows up in the outbox", async ({ page, pageProblems }) => {
   await ready(page);
   // A bad price is refused with a message.
   await page.locator("#a-price").fill("abc");
@@ -102,6 +102,8 @@ test("a price alert fires and shows up in the outbox", async ({ page }) => {
   await page.locator("#a-price").fill("6");
   await page.getByRole("button", { name: "Add alert" }).click();
   await expect(page.locator("#a-msg")).toContainText(/limit/i);
+  // The browser logs the refused request itself (429, the limit of 5 alerts); that one message is expected here.
+  pageProblems.splice(0, pageProblems.length, ...pageProblems.filter((p) => !p.includes("429")));
   await page.getByRole("button", { name: /Remove/ }).first().click();
   await expect(page.locator("#a-msg")).toContainText("removed");
 });
