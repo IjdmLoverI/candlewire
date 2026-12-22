@@ -95,6 +95,24 @@ pub struct ReplayConfig {
     pub fixed: bool,
 }
 
+/// Turns a rate in trades per second into a whole number of trades for each tick, carrying the
+/// remainder, so a rate that does not divide by the number of ticks is still exact over time.
+#[derive(Debug, Default)]
+pub struct RateClock {
+    carry: u64,
+}
+
+impl RateClock {
+    /// Trades to send in this tick, when there are `ticks_per_sec` ticks a second.
+    pub fn take(&mut self, trades_per_sec: u32, ticks_per_sec: u32) -> u64 {
+        let ticks = u64::from(ticks_per_sec.max(1));
+        self.carry += u64::from(trades_per_sec);
+        let n = self.carry / ticks;
+        self.carry %= ticks;
+        n
+    }
+}
+
 /// Sends replay trades with current timestamps until cancelled. Trade ids continue from the
 /// current time, so a restart never reuses an id.
 pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: CancellationToken) {
@@ -136,13 +154,14 @@ pub async fn run_replay(cfg: ReplayConfig, tx: mpsc::Sender<FeedEvent>, cancel: 
     let mut next_id: u64 = 0;
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let per_tick = (cfg.trades_per_sec / 10).max(1);
+    let mut rate = RateClock::default();
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
         let now = now_ms();
+        let per_tick = rate.take(cfg.trades_per_sec, 10);
         for (i, symbol) in cfg.symbols.iter().enumerate() {
             for _ in 0..per_tick {
                 let cents = next_price(&mut rng, prices[i], base_cents(symbol));
@@ -188,7 +207,7 @@ async fn run_file(text: &str, tx: mpsc::Sender<FeedEvent>, cancel: CancellationT
     let span = (last - first + 1_000).max(1);
     info!(
         trades = trades.len(),
-        "replay: recorded trades, not real-time prices"
+        "replay: trades from a file, shifted to the present"
     );
     let run = now_ms();
     let mut round: i64 = 0;
@@ -225,7 +244,7 @@ async fn run_file(text: &str, tx: mpsc::Sender<FeedEvent>, cancel: CancellationT
     }
 }
 
-/// Plays a recorded file once, with its own times and ids, at about `rate` trades per second.
+/// Plays a file of trades once, with their own times and ids, at `rate` trades per second in all.
 async fn run_file_fixed(
     text: &str,
     rate: u32,
@@ -239,11 +258,14 @@ async fn run_file_fixed(
     trades.sort_by_key(|t| t.ts_ms);
     info!(
         trades = trades.len(),
-        rate, "replay: recorded trades with their own times"
+        rate, "replay: trades from a file, with their own times"
     );
-    let per_chunk = usize::try_from((rate / 20).max(1)).unwrap_or(1);
-    for chunk in trades.chunks(per_chunk) {
-        for trade in chunk {
+    let mut clock = RateClock::default();
+    let mut next = 0usize;
+    while next < trades.len() {
+        let n = usize::try_from(clock.take(rate.max(1), 20)).unwrap_or(usize::MAX);
+        let end = next.saturating_add(n).min(trades.len());
+        for trade in &trades[next..end] {
             if tx
                 .send(FeedEvent::Trade {
                     exchange: EXCHANGE.into(),
@@ -255,6 +277,7 @@ async fn run_file_fixed(
                 return;
             }
         }
+        next = end;
         tokio::select! {
             () = cancel.cancelled() => return,
             () = tokio::time::sleep(Duration::from_millis(50)) => {}

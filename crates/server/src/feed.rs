@@ -26,20 +26,22 @@ pub enum FeedEvent {
         exchange: String,
         trade: Trade,
     },
-    /// The first readable frame arrived on a new connection: the subscription works.
+    /// The first readable frame arrived on a new connection. The subscription is not answered yet:
+    /// that is [`FeedEvent::Subscribed`] (Kraken sends a status frame first).
     Connected {
         exchange: String,
         at_ms: i64,
     },
-    /// The connection is gone. `at_ms` is when the last frame arrived, so it is when the data stopped.
     /// The exchange accepted the subscription for one symbol.
     Subscribed {
         exchange: String,
         symbol: String,
     },
-    /// The exchange said something is wrong, for example a symbol it does not know. Retrying will not fix it.
+    /// The exchange said something is wrong, for example a symbol it does not know. Retrying will not
+    /// fix it. `symbol` is set when the text names one of the configured symbols.
     SourceError {
         exchange: String,
+        symbol: Option<String>,
         text: String,
     },
     /// A heartbeat showed that trades were skipped: `count` ids between the last trade read and the heartbeat.
@@ -50,6 +52,7 @@ pub enum FeedEvent {
         from_ms: i64,
         to_ms: i64,
     },
+    /// The connection is gone. `at_ms` is when the last frame arrived, so it is when the data stopped.
     Disconnected {
         exchange: String,
         symbols: Vec<String>,
@@ -251,7 +254,7 @@ async fn read_loop(
                     if !got_first {
                         got_first = true;
                         *lost_at = None;
-                        info!(exchange = %name, "first frame read, subscription works");
+                        info!(exchange = %name, "first frame read, waiting for the subscription answer");
                         if tx
                             .send(FeedEvent::Connected {
                                 exchange: name.to_owned(),
@@ -319,8 +322,15 @@ async fn read_loop(
                     crate::metrics::get().parse_errors.inc();
                     if let crate::exchange::ParseError::Exchange(text) = &e {
                         warn!(exchange = %name, error = %text, "the exchange reported an error");
+                        // The exchange's text usually names the symbol it refused.
+                        let symbol = cfg
+                            .symbols
+                            .iter()
+                            .find(|s| text.contains(s.as_str()))
+                            .cloned();
                         let event = FeedEvent::SourceError {
                             exchange: name.to_owned(),
+                            symbol,
                             text: text.clone(),
                         };
                         if tx.send(event).await.is_err() {

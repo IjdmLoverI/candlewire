@@ -34,6 +34,8 @@ pub struct Metrics {
     pub rejected_future: Counter,
     pub late_dropped: Counter,
     pub rows_refused: Counter,
+    pub clock_pullbacks: Counter,
+    pub alert_checks_lagged: Counter,
     pub source_errors: Counter,
     pub missed_trades: Counter,
     pub ws_lagged: Counter,
@@ -48,7 +50,7 @@ pub fn get() -> &'static Metrics {
 /// The counters as Prometheus text.
 pub fn render() -> String {
     let m = get();
-    let rows: [(&str, &str, u64); 16] = [
+    let rows: [(&str, &str, u64); 18] = [
         (
             "candlewire_trades_total",
             "Trades used to build candles.",
@@ -113,6 +115,16 @@ pub fn render() -> String {
             "candlewire_missed_trades_total",
             "Trades an exchange heartbeat showed were skipped.",
             m.missed_trades.get(),
+        ),
+        (
+            "candlewire_alert_checks_lagged_total",
+            "Candles the alert check skipped because it fell behind.",
+            m.alert_checks_lagged.get(),
+        ),
+        (
+            "candlewire_clock_pullbacks_total",
+            "Times a symbol's clock was set back because its trades kept arriving too late.",
+            m.clock_pullbacks.get(),
         ),
         (
             "candlewire_rows_refused_total",

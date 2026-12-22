@@ -414,7 +414,7 @@ fn quick_writer() -> WriterConfig {
     WriterConfig {
         write_timeout: Duration::from_secs(2),
         retry_pause: Duration::from_millis(100),
-        final_attempts: 2,
+        shutdown_budget: Duration::from_secs(15),
     }
 }
 
@@ -818,4 +818,349 @@ fn a_crash_restart_always_leaves_a_gap_even_when_it_is_quick() {
     let gaps = second.take_batch().gaps;
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].reason, "restart after a crash");
+}
+
+// ---- final review 3: the clock, the gaps and the writer (rules in docs/design.md) ----
+
+/// Steady live trades, one a second, `n` of them from `from`; each arrives `delay` after its time.
+/// The clock of the quiet candles ticks every second of host time, as the engine task does.
+fn steady(e: &mut Engine, from: i64, n: u32, first_id: u32, delay: i64, tally: &mut Tally) {
+    for i in 0..n {
+        let ts = from + i64::from(i) * 1_000;
+        let wall = ts + delay;
+        e.tick(wall - 500);
+        e.on_event_at(kraken(k_trade(first_id + i, ts)), wall);
+        tally.take(e);
+    }
+}
+
+#[test]
+fn a_host_clock_90_seconds_ahead_loses_nothing_and_closes_nothing_early() {
+    // The host clock is 90 s ahead of the exchange: each trade arrives "90 s late".
+    let (mut e, mut tally) = (engine(), Tally::default());
+    k_connect(&mut e, T0 + 30_000);
+    let mut early = 0;
+    for i in 0..300u32 {
+        let ts = T0 + i64::from(i) * 1_000;
+        let wall = ts + 90_000;
+        e.tick(wall - 500);
+        e.on_event_at(kraken(k_trade(i, ts)), wall);
+        let batch = e.take_batch();
+        // A second may close only when exchange time, here the newest trade, is 3 s past its start.
+        early += batch
+            .candles
+            .iter()
+            .filter(|c| {
+                c.closed && c.candle.interval == Interval::Second && c.candle.open_ms + 3_000 > ts
+            })
+            .count();
+        tally.absorb(&batch);
+    }
+    assert_eq!(
+        early, 0,
+        "no candle closed before the exchange time allowed it"
+    );
+    assert_eq!(tally.total(), 300, "no trade was refused or late");
+}
+
+#[test]
+fn a_host_clock_90_seconds_behind_is_refused_loudly_and_recovers_when_the_clock_is_right() {
+    use candlewire_server::status::Status;
+    let status = Arc::new(Status::default());
+    let mut e =
+        Engine::new(BuilderConfig::default(), HashMap::new(), None).with_status(status.clone());
+    let mut tally = Tally::default();
+    for i in 0..30u32 {
+        let wall = T0 + i64::from(i) * 1_000;
+        e.on_event_at(kraken(k_trade(i, wall + 90_000)), wall); // the exchange is 90 s ahead
+        tally.take(&mut e);
+    }
+    assert_eq!(tally.total(), 0);
+    assert!(
+        status.snapshot()["kraken"].refused_since_used >= 20,
+        "healthz says it"
+    );
+    // The host clock is set right: trades flow and the alarm clears.
+    e.on_event_at(kraken(k_trade(100, T0 + 40_000)), T0 + 40_100);
+    tally.take(&mut e);
+    assert_eq!(tally.total(), 1);
+    assert_eq!(status.snapshot()["kraken"].refused_since_used, 0);
+}
+
+#[test]
+fn a_feed_that_turns_90_seconds_late_is_followed_and_not_refused_for_ever() {
+    use candlewire_server::status::Status;
+    let status = Arc::new(Status::default());
+    let mut e =
+        Engine::new(BuilderConfig::default(), HashMap::new(), None).with_status(status.clone());
+    let mut tally = Tally::default();
+    k_connect(&mut e, T0 - 60_000);
+    steady(&mut e, T0, 60, 0, 50, &mut tally); // a minute on time
+                                               // Silence of 90 s: the quiet candles are closed by the running clock.
+    let silent_until = T0 + 59_000 + 90_000;
+    let mut w = T0 + 60_000;
+    while w < silent_until {
+        e.tick(w);
+        w += 1_000;
+    }
+    tally.take(&mut e);
+    let before = candlewire_server::metrics::get().clock_pullbacks.get();
+    // The backlog arrives: 120 trades, each stamped 90 s before it arrives.
+    for i in 0..120u32 {
+        let ts = T0 + 60_000 + i64::from(i) * 1_000;
+        e.on_event_at(kraken(k_trade(1_000 + i, ts)), ts + 90_000);
+        tally.take(&mut e);
+    }
+    assert!(
+        candlewire_server::metrics::get().clock_pullbacks.get() > before,
+        "the clock was set back"
+    );
+    assert_eq!(
+        tally.total(),
+        60 + 100,
+        "only the first 20 late trades were lost, the rest are used"
+    );
+    assert_eq!(
+        status.snapshot()["kraken"].refused_since_used,
+        0,
+        "healthz is good again"
+    );
+}
+
+#[test]
+fn a_closed_candle_is_never_opened_again_when_the_clock_is_pulled_back() {
+    let (mut e, mut tally) = (engine(), Tally::default());
+    k_connect(&mut e, T0 - 60_000);
+    steady(&mut e, T0, 10, 0, 50, &mut tally);
+    for w in 0..20 {
+        e.tick(T0 + 10_000 + w * 1_000);
+    }
+    let closed = e.take_batch();
+    assert!(closed
+        .candles
+        .iter()
+        .any(|c| c.closed && c.candle.open_ms == T0 + 9_000));
+    // 25 late trades for the closed seconds, then one that is new: the stored candle is not rewritten.
+    for i in 0..25u32 {
+        e.on_event_at(kraken(k_trade(500 + i, T0 + 9_000)), T0 + 40_000);
+    }
+    let after = e.take_batch();
+    assert!(
+        after
+            .candles
+            .iter()
+            .all(|c| !(c.candle.interval == Interval::Second && c.candle.open_ms == T0 + 9_000)),
+        "a closed second candle was written again"
+    );
+}
+
+fn alive_state(batch: &Batch) -> (Restored, HashMap<String, (i64, bool)>) {
+    let clean = batch.clean_stop;
+    (
+        batch
+            .states
+            .iter()
+            .cloned()
+            .map(|(e, s, snap)| ((e, s), snap))
+            .collect(),
+        batch
+            .alive
+            .iter()
+            .cloned()
+            .map(|(e, t)| (e, (t, clean)))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_clean_restart_with_a_slow_connect_leaves_exactly_one_gap_and_a_quick_one_none() {
+    let mut first = engine();
+    first.on_event_at(connected(T0), T0);
+    first.on_event_at(event(trade(1, T0 + 100, 1)), T0 + 200);
+    let batch = first.final_batch(T0 + 1_000);
+    let (restored, alive) = alive_state(&batch);
+
+    // Slow: the exchange answers 7 s after the start.
+    let mut slow = Engine::new(BuilderConfig::default(), restored.clone(), None);
+    slow.resume(alive.clone(), T0 + 1_300);
+    slow.on_event_at(connected(T0 + 7_900), T0 + 7_900);
+    slow.on_event_at(subscribed(T0 + 8_000), T0 + 8_000);
+    let gaps = slow.take_batch().gaps;
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!((gaps[0].from_ms, gaps[0].to_ms), (T0 + 1_000, T0 + 8_000));
+    assert_eq!(gaps[0].reason, "restart");
+
+    // Quick: back inside the 2 s allowance, nothing is lost, so there is no gap.
+    let mut quick = Engine::new(BuilderConfig::default(), restored.clone(), None);
+    quick.resume(alive.clone(), T0 + 1_300);
+    quick.on_event_at(connected(T0 + 2_000), T0 + 2_000);
+    quick.on_event_at(subscribed(T0 + 2_500), T0 + 2_500);
+    assert!(quick.take_batch().gaps.is_empty());
+
+    // Never answered: the one-second housekeeping makes the gap, and a later answer ends it.
+    let mut silent = Engine::new(BuilderConfig::default(), restored, None);
+    silent.resume(alive, T0 + 1_300);
+    silent.housekeeping(T0 + 2_000);
+    assert!(
+        silent.take_batch().gaps.is_empty(),
+        "still inside the allowance"
+    );
+    silent.housekeeping(T0 + 4_000);
+    let g = silent.take_batch().gaps;
+    assert_eq!((g.len(), g[0].reason.as_str()), (1, "restart"));
+}
+
+#[test]
+fn the_first_start_marks_the_partial_first_candle_and_a_restore_does_not() {
+    use candlewire_server::engine::EngineConfig;
+    let cfg = EngineConfig {
+        mark_start: true,
+        ..EngineConfig::default()
+    };
+    let mut e = Engine::with_config(cfg, HashMap::new(), None);
+    e.on_event_at(kraken(k_trade(1, T0 + 30_500)), T0 + 30_600);
+    e.on_event_at(kraken(k_trade(2, T0 + 31_000)), T0 + 31_100);
+    let gaps = e.take_batch().gaps;
+    assert_eq!(gaps.len(), 1, "one row, not one per trade: {gaps:?}");
+    assert_eq!((gaps[0].from_ms, gaps[0].to_ms), (T0, T0 + 30_500));
+    assert_eq!(gaps[0].reason, "feed joined mid-candle");
+    // From saved state the first candle is whole: no row.
+    let batch = e.final_batch(T0 + 32_000);
+    let (restored, _) = alive_state(&batch);
+    let mut again = Engine::with_config(cfg, restored, None);
+    again.on_event_at(kraken(k_trade(3, T0 + 33_000)), T0 + 33_100);
+    assert!(again.take_batch().gaps.is_empty());
+    // A trade exactly on the minute has nothing partial before it.
+    let mut aligned = Engine::with_config(cfg, HashMap::new(), None);
+    aligned.on_event_at(kraken(k_trade(1, T0 + 60_000)), T0 + 60_100);
+    assert!(aligned.take_batch().gaps.is_empty());
+}
+
+/// Refuses any batch of more than one row for good; a single row waits for `tries` temporary errors,
+/// except the candle at `refuse_open_ms`, which is refused for good.
+struct Flaky {
+    tries: AtomicU32,
+    refuse_open_ms: i64,
+    written: Mutex<Vec<Batch>>,
+}
+
+impl BatchSink for Flaky {
+    fn write<'a>(
+        &'a self,
+        batch: &'a Batch,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SinkError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let rows = batch.candles.len()
+                + batch.gaps.len()
+                + batch.states.len()
+                + batch.alive.len()
+                + batch.incomplete.len();
+            if rows > 1 {
+                return Err(SinkError::Permanent("one row is bad".into()));
+            }
+            if batch
+                .candles
+                .iter()
+                .any(|c| c.candle.open_ms == self.refuse_open_ms)
+            {
+                return Err(SinkError::Permanent("value out of range".into()));
+            }
+            if self.tries.load(Ordering::SeqCst) > 0 {
+                self.tries.fetch_sub(1, Ordering::SeqCst);
+                return Err(SinkError::Temporary("away".into()));
+            }
+            self.written.lock().unwrap().push(batch.clone());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_by_row_waits_out_a_temporary_error_and_drops_only_what_is_refused_for_good() {
+    let base = now() - now() % 1_000;
+    let sink = Arc::new(Flaky {
+        tries: AtomicU32::new(10),
+        refuse_open_ms: base + 1_000,
+        written: Mutex::new(Vec::new()),
+    });
+    let (tx, rx) = mpsc::channel(100);
+    let task = tokio::spawn(run_engine(
+        engine(),
+        rx,
+        Some(sink.clone() as Arc<dyn BatchSink>),
+        quick_writer(),
+    ));
+    for i in 0..3u32 {
+        tx.send(event(trade(i + 1, base + 100 + i64::from(i) * 1_000, 1)))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    assert!(!task.await.unwrap(), "one row was refused for good");
+    let mut all = Batch::default();
+    for b in sink.written.lock().unwrap().iter() {
+        all.merge(b.clone());
+    }
+    let seconds: Vec<i64> = all
+        .candles
+        .iter()
+        .filter(|c| c.candle.interval == Interval::Second)
+        .map(|c| c.candle.open_ms)
+        .collect();
+    assert!(
+        seconds.contains(&base) && seconds.contains(&(base + 2_000)),
+        "{seconds:?}"
+    );
+    assert!(!seconds.contains(&(base + 1_000)));
+    assert!(
+        !all.states.is_empty() && !all.alive.is_empty(),
+        "the state and the alive time were written"
+    );
+    // The alive row of the last batch says the stop was clean.
+    assert!(
+        sink.written
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.clean_stop && !b.alive.is_empty()),
+        "clean_stop reached the database"
+    );
+}
+
+/// A database that never answers.
+struct Never;
+
+impl BatchSink for Never {
+    fn write<'a>(
+        &'a self,
+        _: &'a Batch,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SinkError>> + Send + 'a>>
+    {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_database_that_never_answers_cannot_keep_the_stop_beyond_the_shutdown_budget() {
+    let (tx, rx) = mpsc::channel(10);
+    let task = tokio::spawn(run_engine(
+        engine(),
+        rx,
+        Some(Arc::new(Never) as Arc<dyn BatchSink>),
+        WriterConfig::default(),
+    ));
+    tx.send(event(trade(1, now(), 1))).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await; // the first batch is stuck in the writer
+    tx.send(event(trade(2, now(), 1))).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(tx);
+    let stopped_at = tokio::time::Instant::now();
+    let ok = task.await.unwrap();
+    assert!(!ok);
+    assert!(
+        stopped_at.elapsed() < Duration::from_secs(20),
+        "the stop took {:?}, Docker waits 20 s",
+        stopped_at.elapsed()
+    );
 }

@@ -24,10 +24,16 @@ The core takes time as an argument and never reads a clock. Live feed, replay an
 
 ## The clock (engine)
 
-* A trade is refused only if its time is more than 10 s ahead of the **host clock** (counted as `rejected_future`). Nothing the exchange repeats can change that rule, so a feed cannot be locked out for ever. If the host clock itself is more than 10 s behind, every trade is refused; the log, the metric and `/healthz` (after 20 refused trades in a row with none used) say so.
-* The exchange clock is estimated as host clock minus the median of recent (arrival time minus trade time), from trades that were new and read outside the 3 s after a connect (the repeats an exchange sends then are old and would spoil it). The estimate only closes quiet candles on time and pulls back a saved clock that is ahead; it never refuses a trade.
-* Quiet candles are closed by this clock, only for a feed that is connected and has been for 3 s, and only when the event queue is empty. During an outage, and while the exchange repeats its last trades after a reconnect, nothing is closed by the wall clock, so those trades still reach the open candles.
-* If more than 5% of trades are late in a minute, a warning says the clock or the load is wrong.
+The rules, in the order they apply to one trade:
+
+1. **Refuse the future.** A trade whose time is more than 10 s ahead of the **host clock** is refused and counted (`rejected_future`). If the host clock itself is more than 10 s behind, every trade is refused: that is a wrong setup, and it is loud (log, metric, `/healthz` after 20 in a row).
+2. **The builder clock follows the trades.** It is the newest trade time seen (core rule 3). Nothing about the host clock enters here, so a host clock that is 90 s ahead or behind, or a feed that is 90 s late, does not change which trades are accepted.
+3. **Quiet candles close on a running estimate of exchange time**, not on the host clock: the newest trade time of the exchange plus the time that has passed since that trade arrived. This needs no knowledge of the host clock's offset, and it can only move forward at the speed of real time. Without any trade read yet since the start (and no saved state) nothing is closed this way. After a restart the estimate starts from the saved clock.
+4. **When the estimate is held.** It closes candles only for a feed that is connected, has been so for 3 s (the trades an exchange repeats after a connect are old and must be read first), and only when the event queue is empty.
+5. **Closed candles stay closed.** The builder remembers the start of the newest closed candle of each length. A trade for a closed candle is lost (marked), never written over the stored candle, even if the clock is pulled back.
+6. **A feed behind the clock is pulled back.** If 20 trades of one symbol in a row are too late, the builder clock and the estimate are set back to the time of the newest of them, and the feed goes on from there. The candles that were closed in the meantime stay closed (rule 5), and their trades are counted as lost. While this lasts `/healthz` is bad (late trades count with refused ones).
+7. A saved clock that is more than 10 s ahead of the host clock is pulled back at a restore.
+8. If more than 5% of trades are late in a minute, a warning says the clock or the load is wrong.
 
 A Coinbase heartbeat carries the last trade id of a product. If it is higher than the last trade read, the difference is counted as missed trades (`missed_trades`) and written as a short gap row. Kraken has no such field.
 
@@ -35,7 +41,13 @@ Exchanges repeat recent trades after a reconnect: Kraken is subscribed with `sna
 
 ## Gaps
 
-A gap row is written when a connection drops, with the start at the last frame that arrived, and is written again with a later end every second while the outage lasts (so a stop during an outage keeps it). For each symbol it ends when the exchange acknowledges that symbol's subscription, or at its first trade; a symbol the exchange rejects stays a gap and shows the error. The engine also saves when each feed was last alive and whether the last run stopped cleanly (`feed_state`). After a clean stop, a gap opens at the next start only if the stop was longer than the lateness allowance. After a crash a gap always opens, however quick the restart, because up to a second of trades after the last write is gone. A quiet but connected symbol is not a gap. A trade that arrives too late for a second in which no other trade was seen has no candle to mark, so it is written as a short gap row.
+A gap row says "no data from here to there". It is written (and written again, longer, every second) while the cause lasts, so a stop during an outage keeps it.
+
+* **Connection lost.** The start is the last frame that arrived. For each symbol it ends when the exchange acknowledges that symbol's subscription, or at its first trade.
+* **Restart.** The engine saves when each feed was last alive and whether the last run stopped cleanly (`feed_state`). At the next start a pending outage begins at that alive time for each saved symbol. It becomes a gap row if data is back later than the lateness allowance (2 s) after it, which is decided when the subscription is acknowledged or a trade arrives, or earlier by the one-second housekeeping if the feed is still not back; it is dropped if data came back inside the allowance. So a slow connect after a clean restart leaves a gap row, and a quick one does not. After a crash the row is always written, however quick the restart, because up to a second of trades after the last write is gone.
+* **First start of a live symbol.** The first trades are the exchange's repeats (Kraken: the last 50), so the candle they start in is partial. A row "feed joined mid-candle" covers the time from the start of that minute to the first trade. A symbol the exchange refuses never gets a trade: it shows the error on the page and no row, because no data was ever expected.
+* **Missed trades** (Coinbase heartbeats), **dropped candles** (database away for long) and **a late trade for a second with no candle** are written as short rows with their own reason.
+* A quiet but connected symbol is not a gap.
 
 ## Writing to PostgreSQL
 
@@ -45,8 +57,8 @@ If the database refuses the data itself (a SQLSTATE of class 22 or 23: bad value
 
 ## Restart and crash
 
-* Clean stop (SIGTERM from `docker stop`, or Ctrl-C): the feeds stop, the engine drains its queue and writes a final batch with every open candle and state. Nothing is lost. If that last write fails the process exits with code 2.
-* Crash (kill -9, power loss): the database holds everything up to the last committed batch (a batch is handed over every second, or earlier when 500 candles changed). Trades received after that, about one second, are lost unless the exchange sends them again. Kraken's snapshot of the last 50 trades does that; they are matched by trade id against the saved ids, so the hole is filled without doubling. This works while fewer than 50 trades arrive in that second. A gap row always records the crash (the process marks `feed_state` as running at start and as clean only at the end of a clean stop).
+* Clean stop (SIGTERM from `docker stop`, or Ctrl-C): the feeds stop, the engine drains its queue and writes a final batch with every open candle and state. All trades the engine had read are kept. The whole shutdown (hand-over and retries) has one budget of 15 s, shorter than the 20 s Docker allows; if the last write does not succeed in it, the log says so and the process exits with code 2. Trades while the process is down are not seen: see Gaps.
+* Crash (kill -9, power loss): the database holds everything up to the last committed batch (a batch is handed over every second, or earlier when 500 candles changed). Trades received after that, about one second, are lost unless the exchange sends them again. Kraken's snapshot of the last 50 trades does that; they are matched by trade id against the saved ids, so the hole is filled without doubling. This works while fewer than 50 trades arrive between the last write and the moment the feed is subscribed again, restart time included. A busy pair at 20 trades a second and a 4 s restart loses about 50; the gap row says when. A gap row always records the crash (the process marks `feed_state` as running at start and as clean only at the end of a clean stop).
 * The state saved with each batch holds the last 1,000 trade ids per symbol (about 11 KB of JSON). That is far more than the 50 trades Kraken repeats, and covers the lateness allowance at the trade rates of the demo. A busier symbol would need a larger window or a compact form.
 
 ## What is tested
