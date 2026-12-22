@@ -203,7 +203,7 @@ async fn candle_history_pages_and_checks_its_input() {
 #[tokio::test]
 #[ignore = "needs DATABASE_URL"]
 async fn alerts_belong_to_one_browser_fire_once_and_land_in_the_outbox() {
-    let ex = "t_api_alerts";
+    let ex = "replay"; // the replay label is added for this exchange name
     let a = app(ex).await;
     let me = client_id(1);
     let other = client_id(2);
