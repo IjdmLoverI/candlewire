@@ -35,7 +35,7 @@ impl TestDb {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         );
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -56,10 +56,10 @@ impl TestDb {
     }
 
     async fn drop_it(self) {
-        let _ = sqlx::query(&format!(
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             self.name
-        ))
+        )))
         .execute(&self.admin)
         .await;
     }
@@ -88,7 +88,7 @@ fn start(db: &TestDb, envs: &[(&str, &str)]) -> Child {
     cmd.spawn().unwrap()
 }
 
-async fn wait_for(pool: &PgPool, sql: &str, min: i64, secs: u64) {
+async fn wait_for(pool: &PgPool, sql: &'static str, min: i64, secs: u64) {
     let until = Instant::now() + Duration::from_secs(secs);
     loop {
         let n: i64 = sqlx::query(sql)
