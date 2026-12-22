@@ -494,7 +494,7 @@ impl Engine {
         }
         Batch {
             candles: self.pending.drain().map(|(_, v)| v).collect(),
-            gaps: std::mem::take(&mut self.gaps),
+            gaps: dedupe_gaps(std::mem::take(&mut self.gaps)),
             states,
             alive: self.alive.iter().map(|(e, t)| (e.clone(), *t)).collect(),
             incomplete: self.incomplete.drain().collect(),
@@ -667,4 +667,15 @@ fn hand_over(
             *backlog = b
         }
     }
+}
+
+/// One row per outage, the latest version of it. Rows are pushed in time order.
+fn dedupe_gaps(rows: Vec<GapRow>) -> Vec<GapRow> {
+    let mut latest: HashMap<(String, String, i64), GapRow> = HashMap::new();
+    for g in rows {
+        latest.insert((g.exchange.clone(), g.symbol.clone(), g.from_ms), g);
+    }
+    let mut out: Vec<GapRow> = latest.into_values().collect();
+    out.sort_by_key(|g| (g.from_ms, g.symbol.clone()));
+    out
 }
