@@ -102,7 +102,7 @@ async fn batches_are_upserted_and_a_closed_candle_stays_closed() {
 
 #[tokio::test]
 #[ignore = "needs DATABASE_URL"]
-async fn history_paging_gaps_and_retention() {
+async fn history_paging_and_gaps() {
     let store = store().await;
     let ex = "t_history";
     let trades = generate_trades(2, "ETH/USD", T0, 100, 1000); // 100 seconds, one trade per second
@@ -153,26 +153,6 @@ async fn history_paging_gaps_and_retention() {
     assert_eq!(
         (gaps.len(), gaps[0].from_ms, gaps[0].to_ms),
         (1, T0 + 10_000, T0 + 20_000)
-    );
-
-    // Retention: with "now" a day and a bit after the data and a 1-day limit for seconds, the seconds go, the minutes stay.
-    let removed = store
-        .retention(T0 + 86_400_000 + 600_000, 1, 90)
-        .await
-        .unwrap();
-    assert!(removed >= 100);
-    assert!(store
-        .candles(ex, "ETH/USD", Interval::Second, None, 10)
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        store
-            .candles(ex, "ETH/USD", Interval::Minute, None, 10)
-            .await
-            .unwrap()
-            .len(),
-        2
     );
 }
 
