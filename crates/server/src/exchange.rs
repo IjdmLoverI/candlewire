@@ -38,6 +38,16 @@ pub enum ParseError {
     Exchange(String),
 }
 
+/// The symbol that an error text of an exchange names, as a whole word: "BTC/USD" is not named by
+/// "BTC/USDX not supported". Coinbase writes BTC-USD for BTC/USD.
+pub fn symbol_in<'a>(text: &str, symbols: &'a [String]) -> Option<&'a String> {
+    let words: Vec<String> = text
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '-' | '.')))
+        .map(|w| w.trim_matches(['.', '-', '/']).replace('-', "/"))
+        .collect();
+    symbols.iter().find(|s| words.contains(s))
+}
+
 pub trait Exchange: Send + Sync {
     /// Short stable name, used in the database and the API.
     fn name(&self) -> &'static str;

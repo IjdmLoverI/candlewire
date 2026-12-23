@@ -3,7 +3,7 @@
 //! A value that cannot be read is an error that names the variable. It is never replaced by the
 //! default without a word. An empty value counts as "not set" (compose passes empty strings).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ impl FromStr for Cidr {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub database_url: String,
     /// `kraken`, `coinbase` or `replay`.
@@ -102,6 +102,18 @@ pub struct Config {
     pub alerts_per_min: usize,
     /// Active alerts one address may hold.
     pub alerts_per_ip: usize,
+}
+
+/// Only what is safe in a log: the database address and the bot token hold secrets.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("sources", &self.sources)
+            .field("symbols", &self.symbols)
+            .field("listen", &self.listen)
+            .field("telegram", &self.telegram_token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -144,6 +156,18 @@ fn flag(get: Lookup<'_>, name: &'static str) -> Result<bool, ConfigError> {
     }
 }
 
+/// Refuses a list that names the same thing twice: two feeds of one exchange would fight over its state.
+fn no_repeats(name: &'static str, items: &[String]) -> Result<(), ConfigError> {
+    match items
+        .iter()
+        .enumerate()
+        .find(|(i, s)| items[..*i].contains(s))
+    {
+        Some((_, twice)) => Err(bad(name, twice, "written twice")),
+        None => Ok(()),
+    }
+}
+
 fn list(get: Lookup<'_>, name: &str, default: &str) -> Vec<String> {
     var(get, name)
         .unwrap_or_else(|| default.to_owned())
@@ -156,6 +180,17 @@ fn list(get: Lookup<'_>, name: &str, default: &str) -> Vec<String> {
 pub const SOURCES: [&str; 3] = ["kraken", "coinbase", "replay"];
 
 impl Config {
+    /// Where this server answers on its own machine: the listen address, or loopback if it listens
+    /// everywhere.
+    pub fn reachable_at(&self) -> SocketAddr {
+        let ip = match self.listen.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        };
+        SocketAddr::new(ip, self.listen.port())
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(&|name| std::env::var(name).ok())
     }
@@ -177,6 +212,7 @@ impl Config {
                 "unknown source; use kraken, coinbase or replay",
             ));
         }
+        no_repeats("CANDLEWIRE_SOURCES", &sources)?;
         let symbols = list(get, "CANDLEWIRE_SYMBOLS", "BTC/USD,ETH/USD");
         if symbols.is_empty() {
             return Err(bad(
@@ -195,6 +231,7 @@ impl Config {
                 "write a pair as BASE/QUOTE, for example BTC/USD",
             ));
         }
+        no_repeats("CANDLEWIRE_SYMBOLS", &symbols)?;
         let listen_text = var(get, "CANDLEWIRE_LISTEN").unwrap_or_else(|| "0.0.0.0:3350".into());
         let listen = listen_text.parse().map_err(|_| {
             bad(

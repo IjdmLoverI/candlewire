@@ -112,3 +112,21 @@ fn subscribe_messages_name_the_channels() {
     let c = Coinbase.subscribe_messages(&symbols).remove(0);
     assert!(c.contains("matches") && c.contains("heartbeat") && c.contains("BTC-USD"));
 }
+
+#[test]
+fn an_error_belongs_to_the_symbol_it_names_as_a_whole_word() {
+    let symbols: Vec<String> = ["BTC/USD", "BTC/USDX", "ETH/USD"].map(String::from).into();
+    let named =
+        |text: &str| candlewire_server::exchange::symbol_in(text, &symbols).map(String::as_str);
+    assert_eq!(
+        named("Currency pair not supported BTC/USDX"),
+        Some("BTC/USDX")
+    );
+    assert_eq!(
+        named("Currency pair not supported BTC/USD."),
+        Some("BTC/USD")
+    );
+    assert_eq!(named("Currency pair not supported WBTC/USD"), None);
+    assert_eq!(named("ETH-USD is not a valid product"), Some("ETH/USD"));
+    assert_eq!(named("Too many requests"), None);
+}

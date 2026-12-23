@@ -108,7 +108,7 @@ async fn app_with(o: Options) -> App {
         trusted_proxies: Arc::new(o.trusted),
         ws_per_ip: o.ws_per_ip,
         alerts_per_min: 1000,
-        ws_ips: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        ws_ips: Arc::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -260,6 +260,17 @@ async fn candle_history_pages_checks_its_input_and_answers_errors_in_json() {
     .unwrap();
     assert_eq!(last["candles"].as_array().unwrap().len(), 20);
     assert!(last["next_before"].is_null());
+    // Exactly as many rows as asked for, and nothing older: this is the last page too.
+    let exact: Value = get(&format!(
+        "interval=1s&limit=20&before={}",
+        second["next_before"]
+    ))
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(exact["candles"].as_array().unwrap().len(), 20);
+    assert!(exact["next_before"].is_null());
 
     for bad in [
         "interval=2s",
@@ -1149,4 +1160,51 @@ async fn a_client_that_never_finishes_its_request_is_cut_off() {
         "cut off after {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_alert_becomes_active_even_if_the_browser_goes_away_while_it_is_saved() {
+    let ex = "t_gone";
+    let a = app(ex).await;
+    let me = client_id(31);
+    // The table is locked, so the request hangs in the middle of saving.
+    let mut lock = a.store.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE alerts IN EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let gone = tokio::time::timeout(
+        Duration::from_millis(300),
+        post_alert(&a, &me, above(ex, "100")),
+    )
+    .await;
+    assert!(gone.is_err(), "the browser gave up");
+    lock.rollback().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let later = candlewire_server::now_ms() + 2_000;
+    a.alerts
+        .on_candle(ex, "BTC/USD", later, dec!(101), dec!(101), dec!(101));
+    assert_eq!(wait_outbox(&a, &me, 1).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_file_that_the_browser_has_is_not_sent_again() {
+    let a = app("t_etag").await;
+    for path in ["/", "/app.js", "/vendor/lightweight-charts.js"] {
+        let url = format!("{}{path}", a.base);
+        let first = a.http.get(&url).send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        let etag = first.headers()["etag"].to_str().unwrap().to_owned();
+        assert!(!first.bytes().await.unwrap().is_empty());
+        for (tag, status) in [
+            (etag.clone(), 304),
+            (format!("\"other\", W/{etag}"), 304),
+            ("\"other\"".to_owned(), 200),
+        ] {
+            let again = a.http.get(&url).header("if-none-match", tag);
+            assert_eq!(again.send().await.unwrap().status(), status);
+        }
+    }
 }

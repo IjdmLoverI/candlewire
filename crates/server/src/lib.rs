@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod exchange;
 pub mod feed;
+pub mod limits;
 pub mod metrics;
 pub mod replay;
 pub mod serve;

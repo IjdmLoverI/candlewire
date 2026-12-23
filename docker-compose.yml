@@ -1,6 +1,10 @@
 # One command: docker compose up   ->   http://localhost:3350
 # Demo mode: generated "replay" prices, so it works offline. For live prices from Kraken:
 #   CANDLEWIRE_SOURCES=kraken docker compose up
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
 services:
   db:
     image: postgres:16-alpine
@@ -15,6 +19,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    logging: *logging
 
   app:
     build: .
@@ -22,7 +27,8 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "${PORT:-3350}:3350"
+      # BIND=127.0.0.1 keeps the app off the network, for a proxy on the same machine.
+      - "${BIND:-0.0.0.0}:${PORT:-3350}:3350"
     environment:
       DATABASE_URL: postgres://candlewire:candlewire@db:5432/candlewire
       CANDLEWIRE_SOURCES: ${CANDLEWIRE_SOURCES:-replay}
@@ -38,7 +44,13 @@ services:
       CANDLEWIRE_RETENTION_1S_DAYS: ${CANDLEWIRE_RETENTION_1S_DAYS:-2}
       CANDLEWIRE_RETENTION_1M_DAYS: ${CANDLEWIRE_RETENTION_1M_DAYS:-30}
       RUST_LOG: ${RUST_LOG:-info}
+    # The program writes no files and needs no privileges.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 200
     mem_limit: 512m
+    logging: *logging
     restart: unless-stopped
     stop_grace_period: 20s
 

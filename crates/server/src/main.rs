@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Context;
 use candlewire_core::BuilderConfig;
@@ -175,12 +175,16 @@ async fn run() -> anyhow::Result<bool> {
         trusted_proxies: Arc::new(cfg.trusted_proxies.clone()),
         ws_per_ip: cfg.ws_per_ip,
         alerts_per_min: cfg.alerts_per_min,
-        ws_ips: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        ws_ips: Arc::default(),
     };
     {
         let cancel = app_cancel.clone();
+        let limits = ServeConfig {
+            trusted_proxies: state.trusted_proxies.clone(),
+            ..ServeConfig::default()
+        };
         tasks.spawn(async move {
-            let result = serve(listener, api::router(state), cancel, ServeConfig::default()).await;
+            let result = serve(listener, api::router(state), cancel, limits).await;
             if let Err(e) = &result {
                 error!(error = %e, "server error");
             }
@@ -240,10 +244,11 @@ async fn wait_for_stop() {
 /// Asks the running server for /healthz without any extra tools in the image. True when it answers 200.
 async fn healthcheck() -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listen = std::env::var("CANDLEWIRE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3350".into());
-    let port = listen.rsplit(':').next().unwrap_or("3350");
+    let Ok(cfg) = Config::from_env() else {
+        return false;
+    };
     let attempt = async {
-        let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        let mut stream = tokio::net::TcpStream::connect(cfg.reachable_at())
             .await
             .ok()?;
         stream
