@@ -34,7 +34,7 @@ Or put `CANDLEWIRE_SOURCES=kraken` in a file named `.env` next to `docker-compos
 - **Candles.** Open, high, low, close, volume and trade count, with decimal numbers (no floats). Late, repeated and out-of-order trades are handled by written rules: [docs/design.md](docs/design.md).
 - **Gaps are recorded.** A dropped or silent connection is reconnected with growing, jittered pauses. The time with no data is stored as a gap. No candle is invented.
 - **Storage.** PostgreSQL with migrations, batch writes, one transaction per batch, and a retention setting.
-- **API.** Symbols, candle history with paging, `/healthz`, Prometheus `/metrics`, and a WebSocket for live candles. A slow browser cannot slow the others or grow memory.
+- **API.** Symbols, candle history with paging, `/healthz`, Prometheus `/metrics`, and a WebSocket for live candles: [docs/api.md](docs/api.md). A slow browser cannot slow the others or grow memory.
 - **Alerts.** "Tell me when X goes above or below Y". They land in an outbox on the page, or go to Telegram or a webhook if the server is set up for it. No accounts. Webhooks cannot reach private addresses.
 - **Page.** English and Ukrainian, works from 320 px wide, no framework. The chart is [Lightweight Charts](https://github.com/tradingview/lightweight-charts) by TradingView (Apache-2.0, see `crates/server/web/vendor/`).
 
@@ -60,13 +60,20 @@ cargo test --workspace -- --include-ignored --skip measure
 
 The tests of the real binary (SIGTERM, SIGKILL) run on Linux and macOS only; on Windows they are skipped, and CI runs them.
 
+The browser tests need Node.js and a freshly started app with higher alert limits, because they add many alerts from one address:
+
+```bash
+CANDLEWIRE_ALERTS_PER_MIN=1000 CANDLEWIRE_ALERTS_PER_IP=1000 docker compose up -d --build --wait
+cd web-tests && npm ci && npx playwright install chromium && npx playwright test
+```
+
 CI runs all of it, plus `cargo deny`, the Docker image, and browser tests against `docker compose up`. What is covered:
 
 - **Core:** unit and property tests, including "a restart at any point gives the same candles".
 - **Feeds:** frames from the docs, and a fake exchange that drops, goes silent and sends garbage.
 - **Engine:** gaps, clock handling with fake time (host clock 90 s ahead or behind, a feed 90 s late, a clean restart with a slow connect, the first start), a stalled or failing database, a row the database refuses.
 - **Real binary, real PostgreSQL:** SIGTERM stops cleanly; SIGKILL in the middle of a feed plus a restart gives exactly the candles of an uninterrupted run (every column of the table except the exchange and the symbol, which do not change in the test), when the exchange repeats its last 50 trades and fewer than 50 arrive between two writes.
-- **API:** paging, alert rules, a browser that stops reading, message and socket limits, `/healthz`, SSRF address checks.
+- **API:** paging, alert rules, a browser that stops reading, message, socket and connection limits, clients that hold connections, `/healthz`, SSRF address checks.
 - **Page:** layout at 10 widths and 2 heights in both languages, axe accessibility, the alert flow, a Ukrainian page with no English words left, a failed remove, prices typed with a comma, an outage while the page is open (note and hole in the chart), a page that fell behind, a refused socket, the focus in a list that refreshes.
 
 No test calls a real exchange.
@@ -93,4 +100,4 @@ These are test numbers from one machine. They say how fast the engine works on g
 - Everything on the page is shown in UTC.
 - One server, one database. It is a demo, not a market data platform.
 
-More: [docs/design.md](docs/design.md), [docs/demo-hosting.md](docs/demo-hosting.md). Licence: MIT.
+More: [docs/api.md](docs/api.md), [docs/design.md](docs/design.md), [docs/demo-hosting.md](docs/demo-hosting.md). Licence: MIT.

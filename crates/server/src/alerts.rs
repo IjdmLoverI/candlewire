@@ -83,7 +83,7 @@ pub struct Alert {
 pub struct OutboxEntry {
     pub id: i64,
     pub alert_id: String,
-    /// The message as sent to Telegram or a webhook (English).
+    /// The message as sent to Telegram or a webhook (English), and then how the sending went.
     pub text: String,
     /// The same facts as fields, so the page can write the message in its own language:
     /// exchange, symbol, direction, threshold, price, replay (bool), delivery (null, or a code).
@@ -273,6 +273,27 @@ struct Triggered {
     price: Decimal,
 }
 
+/// The message of a fired alert, the same in the outbox, in Telegram and in a webhook.
+fn alert_text(t: &Triggered) -> String {
+    let alert = &t.alert;
+    let mut text = format!(
+        "{} {} is {} {} (now {})",
+        alert.exchange,
+        alert.symbol,
+        alert.direction.as_str(),
+        alert.price.normalize(),
+        t.price.normalize()
+    );
+    if is_replay(alert) {
+        text.push_str(" [replay data, not a real price]");
+    }
+    text
+}
+
+fn is_replay(alert: &Alert) -> bool {
+    alert.exchange == crate::replay::EXCHANGE
+}
+
 /// Takes one alert out of the queue by its id. Its owner may have removed it while it was being
 /// written, so the head of the queue can already be another alert, which must stay.
 fn take_out(queue: &mut VecDeque<Triggered>, id: &str) {
@@ -369,7 +390,7 @@ impl AlertService {
 
     /// Validates and stores a new alert.
     pub async fn create(
-        &self,
+        self: &Arc<Self>,
         client: &str,
         owner: &str,
         new: NewAlert,
@@ -419,6 +440,15 @@ impl AlertService {
             created_ms: now_ms(),
             fired_ms: None,
         };
+        // In a task of its own: when the browser goes away in the middle, this function is dropped, and an
+        // alert that is saved but not active would wait for ever.
+        let this = Arc::clone(self);
+        tokio::spawn(async move { this.save_and_activate(alert).await })
+            .await
+            .map_err(|_| AlertError::Storage)?
+    }
+
+    async fn save_and_activate(&self, alert: Alert) -> Result<Alert, AlertError> {
         let _one_at_a_time = self.create_lock.lock().await;
         {
             // Alerts that wait to be written still count: they are not finished.
@@ -428,10 +458,10 @@ impl AlertService {
             let (mut mine, mut from_address, mut all) = (0usize, 0usize, 0usize);
             for a in waiting {
                 all += 1;
-                if a.client == client {
+                if a.client == alert.client {
                     mine += 1;
                 }
-                if a.owner == owner {
+                if a.owner == alert.owner {
                     from_address += 1;
                 }
             }
@@ -601,25 +631,14 @@ impl AlertService {
     async fn fire(&self, t: &Triggered) -> Result<Fired, sqlx::Error> {
         let now = now_ms();
         let alert = &t.alert;
-        let replay = alert.exchange == crate::replay::EXCHANGE;
-        let mut text = format!(
-            "{} {} is {} {} (now {})",
-            alert.exchange,
-            alert.symbol,
-            alert.direction.as_str(),
-            alert.price.normalize(),
-            t.price.normalize()
-        );
-        if replay {
-            text.push_str(" [replay data, not a real price]");
-        }
+        let text = alert_text(t);
         let data = serde_json::json!({
             "exchange": alert.exchange,
             "symbol": alert.symbol,
             "direction": alert.direction.as_str(),
             "threshold": alert.price.normalize().to_string(),
             "price": t.price.normalize().to_string(),
-            "replay": replay,
+            "replay": is_replay(alert),
             "delivery": serde_json::Value::Null,
         });
         let mut tx = self.store.pool().begin().await?;
@@ -657,14 +676,7 @@ impl AlertService {
                 return;
             };
             let alert = &t.alert;
-            let text = format!(
-                "{} {} is {} {} (now {})",
-                alert.exchange,
-                alert.symbol,
-                alert.direction.as_str(),
-                alert.price.normalize(),
-                t.price.normalize()
-            );
+            let text = alert_text(&t);
             let (code, note) = match &alert.target {
                 Target::Outbox => return,
                 Target::Telegram { chat_id } => match this.send_telegram(chat_id, &text).await {
@@ -729,7 +741,7 @@ impl AlertService {
         let r = client
             .post(parsed)
             .json(&serde_json::json!({
-                "text": text, "exchange": alert.exchange, "symbol": alert.symbol,
+                "text": text, "replay": is_replay(alert), "exchange": alert.exchange, "symbol": alert.symbol,
                 "direction": alert.direction, "threshold": alert.price, "price": price, "time_ms": now
             }))
             .send()
@@ -752,10 +764,10 @@ fn alert_from_row(r: &sqlx::postgres::PgRow, with_fired: bool) -> Result<Alert, 
         owner: r.try_get("owner")?,
         exchange: r.try_get("exchange")?,
         symbol: r.try_get("symbol")?,
-        direction: if direction == "above" {
-            Direction::Above
-        } else {
-            Direction::Below
+        direction: match direction.as_str() {
+            "above" => Direction::Above,
+            "below" => Direction::Below,
+            _ => return Err(StoreError::Data(format!("unknown direction {direction:?}"))),
         },
         price: r.try_get("price")?,
         target: serde_json::from_value(target).map_err(|e| StoreError::Data(e.to_string()))?,
@@ -788,6 +800,17 @@ mod tests {
             },
             price: Decimal::ONE,
         }
+    }
+
+    #[test]
+    fn every_message_about_generated_prices_says_so() {
+        let mut t = triggered("a");
+        assert_eq!(alert_text(&t), "kraken BTC/USD is above 1 (now 1)");
+        t.alert.exchange = crate::replay::EXCHANGE.into();
+        assert_eq!(
+            alert_text(&t),
+            "replay BTC/USD is above 1 (now 1) [replay data, not a real price]"
+        );
     }
 
     #[test]

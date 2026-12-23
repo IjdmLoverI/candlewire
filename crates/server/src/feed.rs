@@ -322,12 +322,7 @@ async fn read_loop(
                     crate::metrics::get().parse_errors.inc();
                     if let crate::exchange::ParseError::Exchange(text) = &e {
                         warn!(exchange = %name, error = %text, "the exchange reported an error");
-                        // The exchange's text usually names the symbol it refused.
-                        let symbol = cfg
-                            .symbols
-                            .iter()
-                            .find(|s| text.contains(s.as_str()))
-                            .cloned();
+                        let symbol = crate::exchange::symbol_in(text, &cfg.symbols).cloned();
                         let event = FeedEvent::SourceError {
                             exchange: name.to_owned(),
                             symbol,

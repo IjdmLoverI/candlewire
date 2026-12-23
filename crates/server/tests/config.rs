@@ -34,7 +34,9 @@ fn a_bad_value_is_an_error_that_names_the_variable() {
     for (name, value) in [
         ("CANDLEWIRE_SOURCES", ","),
         ("CANDLEWIRE_SOURCES", "kraken,nope"),
+        ("CANDLEWIRE_SOURCES", "kraken,kraken"),
         ("CANDLEWIRE_SYMBOLS", "BTCUSD"),
+        ("CANDLEWIRE_SYMBOLS", "BTC/USD,ETH/USD,BTC/USD"),
         ("CANDLEWIRE_LISTEN", "everywhere"),
         ("CANDLEWIRE_REPLAY_RATE", "fast"),
         ("CANDLEWIRE_REPLAY_RATE", "0"),
@@ -51,6 +53,34 @@ fn a_bad_value_is_an_error_that_names_the_variable() {
         let err = load(&[(name, value)]).expect_err(&format!("{name}={value}"));
         assert!(err.contains(name), "{err}");
     }
+}
+
+#[test]
+fn the_health_check_goes_where_the_server_listens() {
+    for (listen, asks) in [
+        ("", "127.0.0.1:3350"),
+        ("0.0.0.0:80", "127.0.0.1:80"),
+        ("[::]:80", "[::1]:80"),
+        ("10.0.0.5:3350", "10.0.0.5:3350"),
+        ("[::1]:3350", "[::1]:3350"),
+    ] {
+        let c = load(&[("CANDLEWIRE_LISTEN", listen)]).unwrap();
+        assert_eq!(c.reachable_at().to_string(), asks);
+    }
+}
+
+#[test]
+fn secrets_do_not_get_into_a_log() {
+    let c = load(&[
+        ("DATABASE_URL", "postgres://me:hunter2@db/x"),
+        ("CANDLEWIRE_TELEGRAM_TOKEN", "123:abc"),
+    ])
+    .unwrap();
+    let text = format!("{c:?}");
+    assert!(
+        !text.contains("hunter2") && !text.contains("123:abc"),
+        "{text}"
+    );
 }
 
 #[test]

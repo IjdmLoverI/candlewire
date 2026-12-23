@@ -5,21 +5,24 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, MethodRouter};
 use axum::{middleware, Json, Router};
 use candlewire_core::Interval;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use crate::alerts::{Alert, AlertError, AlertService, NewAlert, OutboxEntry};
 use crate::config::Cidr;
 use crate::engine::{ExCandle, GapRow};
+use crate::limits::{AddressCounter, AddressPlace};
 use crate::metrics;
 use crate::now_ms;
 use crate::replay;
@@ -77,7 +80,7 @@ pub struct AppState {
     pub ws_per_ip: usize,
     /// New alerts one address may create in a minute.
     pub alerts_per_min: usize,
-    pub ws_ips: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    pub ws_ips: Arc<AddressCounter>,
 }
 
 /// The address of the caller. `X-Forwarded-For` counts only when the direct peer is a trusted proxy
@@ -122,27 +125,6 @@ pub fn limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Counts a socket for its address and gives the place back when dropped.
-struct WsIpGuard {
-    ips: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    ip: IpAddr,
-}
-
-impl Drop for WsIpGuard {
-    fn drop(&mut self) {
-        let mut map = self
-            .ips
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = map.get_mut(&self.ip) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                map.remove(&self.ip);
-            }
-        }
-    }
-}
-
 pub const MAX_WS_CLIENTS: usize = 200;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -182,57 +164,45 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async {
-                asset(
-                    "text/html; charset=utf-8",
-                    include_str!("../web/index.html").as_bytes(),
-                )
-            }),
+            asset(
+                "text/html; charset=utf-8",
+                include_str!("../web/index.html").as_bytes(),
+            ),
         )
         .route(
             "/app.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/app.js").as_bytes(),
-                )
-            }),
+            asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../web/app.js").as_bytes(),
+            ),
         )
         .route(
             "/style.css",
-            get(|| async {
-                asset(
-                    "text/css; charset=utf-8",
-                    include_str!("../web/style.css").as_bytes(),
-                )
-            }),
+            asset(
+                "text/css; charset=utf-8",
+                include_str!("../web/style.css").as_bytes(),
+            ),
         )
         .route(
             "/vendor/lightweight-charts.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("../web/vendor/lightweight-charts.js"),
-                )
-            }),
+            asset(
+                "text/javascript; charset=utf-8",
+                include_bytes!("../web/vendor/lightweight-charts.js"),
+            ),
         )
         .route(
             "/vendor/LICENSE-lightweight-charts.txt",
-            get(|| async {
-                asset(
-                    "text/plain; charset=utf-8",
-                    include_str!("../web/vendor/LICENSE-lightweight-charts.txt").as_bytes(),
-                )
-            }),
+            asset(
+                "text/plain; charset=utf-8",
+                include_str!("../web/vendor/LICENSE-lightweight-charts.txt").as_bytes(),
+            ),
         )
         .route(
             "/vendor/NOTICE-lightweight-charts.txt",
-            get(|| async {
-                asset(
-                    "text/plain; charset=utf-8",
-                    include_str!("../web/vendor/NOTICE-lightweight-charts.txt").as_bytes(),
-                )
-            }),
+            asset(
+                "text/plain; charset=utf-8",
+                include_str!("../web/vendor/NOTICE-lightweight-charts.txt").as_bytes(),
+            ),
         )
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/healthz", get(healthz))
@@ -274,15 +244,34 @@ async fn request_timeout(request: axum::extract::Request, next: middleware::Next
     }
 }
 
-fn asset(content_type: &'static str, body: &[u8]) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body.to_vec(),
-    )
-        .into_response()
+/// A file of the page, built into the program. The browser asks every time whether its copy is still
+/// good, and gets the file only when it is not.
+fn asset(content_type: &'static str, body: &'static [u8]) -> MethodRouter<AppState> {
+    let hash = Sha256::digest(body);
+    let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let etag = format!("\"{hex}\"");
+    get(move |headers: HeaderMap| async move {
+        let same = headers
+            .get_all(header::IF_NONE_MATCH)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            // A proxy that packs the answer marks the tag as weak.
+            .any(|tag| tag.trim().trim_start_matches("W/") == etag);
+        let about = [
+            (header::CACHE_CONTROL, "no-cache".to_owned()),
+            (header::ETAG, etag),
+        ];
+        if same {
+            return (StatusCode::NOT_MODIFIED, about).into_response();
+        }
+        (
+            about,
+            [(header::CONTENT_TYPE, content_type)],
+            Bytes::from_static(body),
+        )
+            .into_response()
+    })
 }
 
 async fn security_headers(mut response: Response) -> Response {
@@ -400,15 +389,17 @@ async fn candles(
     }
     let rows = st
         .store
-        .candles(&q.exchange, &q.symbol, interval, q.before, limit)
+        .candles(&q.exchange, &q.symbol, interval, q.before, limit + 1)
         .await
         .map_err(server_error)?;
-    let next_before = if i64::try_from(rows.len()).unwrap_or(0) == limit {
-        rows.last().map(|c| c.candle.open_ms)
+    // One row more than asked for tells whether there is another page.
+    let mut out = rows;
+    let next_before = if i64::try_from(out.len()).unwrap_or(0) > limit {
+        out.pop();
+        out.last().map(|c| c.candle.open_ms)
     } else {
         None
     };
-    let mut out = rows;
     out.reverse();
     // The gaps of this page only: from its first candle to where the next page starts.
     // An empty page has no first candle; then the newest gaps are the only explanation there is.
@@ -512,24 +503,12 @@ async fn ws_upgrade(
         return Err(bad("unknown exchange or symbol"));
     }
     let ip = limit_key(client_ip(&headers, addr.ip(), &st.trusted_proxies));
-    let ip_guard = {
-        let mut map = st
-            .ws_ips
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = map.entry(ip).or_insert(0);
-        if *n >= st.ws_per_ip {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many live connections from this address".into(),
-            ));
-        }
-        *n += 1;
-        WsIpGuard {
-            ips: st.ws_ips.clone(),
-            ip,
-        }
-    };
+    let place = st.ws_ips.take(ip, st.ws_per_ip).ok_or_else(|| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many live connections from this address".into(),
+        )
+    })?;
     let permit = st.ws_slots.clone().try_acquire_owned().map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -544,7 +523,7 @@ async fn ws_upgrade(
         .max_frame_size(1024)
         .on_upgrade(move |socket| {
             client_loop(
-                socket, rx, status, q.exchange, q.symbol, interval, permit, ip_guard,
+                socket, rx, status, q.exchange, q.symbol, interval, permit, place,
             )
         }))
 }
@@ -592,7 +571,7 @@ async fn client_loop(
     symbol: String,
     interval: Interval,
     _permit: OwnedSemaphorePermit,
-    _ip_guard: WsIpGuard,
+    _place: AddressPlace,
 ) {
     let mut status_tick = tokio::time::interval(Duration::from_secs(2));
     loop {
