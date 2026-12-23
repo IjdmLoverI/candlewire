@@ -180,7 +180,7 @@
     document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
     document.querySelectorAll("[data-i18n-label]").forEach((el) => { el.setAttribute("aria-label", t(el.dataset.i18nLabel)); });
     $("lang").textContent = lang === "en" ? "UK" : "EN";
-    $("lang").setAttribute("aria-label", lang === "en" ? "Українська" : "English");
+    $("lang").setAttribute("aria-label", lang === "en" ? "UK, Українська" : "EN, English");
     $("a-price").setAttribute("aria-label", t("price"));
     // The texts of existing options change; the options and the selection stay.
     Array.from($("symbol").options).forEach((o, i) => { if (symbols[i]) o.textContent = marketLabel(symbols[i]); });
