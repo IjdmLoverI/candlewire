@@ -98,7 +98,8 @@
     if (value.replace(".", "").length > 24) return { ok: false, reason: "price_long" };
     return { ok: true, value };
   }
-  window.__cw = { decimalsOf, parsePrice };
+  // Read-only view of the page's insides for the browser tests.
+  window.__cw = { decimalsOf, parsePrice, buffered: () => sinceOpen.length, priceFormat: () => series.options().priceFormat, bars: () => series.data(), xOf: (time) => chart.timeScale().timeToCoordinate(time) };
 
   // ---------------------------------------------------------------- state
   let config = { alerts: { outbox: true } };
@@ -119,6 +120,8 @@
   let feedAt = 0;
   let lastCandle = null; // the candle shown in #last
   let noteUntil = 0;
+  let noteKey = null;
+  let fitNext = false; // show the whole history once, with the first answer after a selection
   let reloadTimer = null;
 
   // ---------------------------------------------------------------- the one place that decides the state
@@ -289,12 +292,12 @@
   function setNote(key, params, seconds) {
     const note = $("note");
     note.dataset.text = key ? t(key, params) : "";
-    noteUntil = Date.now() + (seconds || 0) * 1000;
-    if (!key) noteUntil = 0;
+    noteKey = key;
+    noteUntil = key ? Date.now() + seconds * 1000 : 0;
     note.textContent = key ? note.dataset.text : "";
   }
 
-  async function loadHistory(opts) {
+  async function loadHistory() {
     if (!current) return;
     const seq = ++histSeq;
     const sel = selSeq;
@@ -309,11 +312,11 @@
       loading = false;
       setNote("chartLoadFailed", {}, 4);
       clearTimeout(reloadTimer);
-      reloadTimer = setTimeout(() => loadHistory(opts), 3000);
+      reloadTimer = setTimeout(loadHistory, 3000);
       return;
     }
     if (seq !== histSeq || sel !== selSeq) return; // an older answer
-    setNote("");
+    if (noteKey === "chartLoadFailed") setNote(null); // the "fell behind" note stays for its own time
     barTimes.clear();
     incompleteTimes.clear();
     for (const c of page.candles) {
@@ -328,7 +331,8 @@
     const buffered = sinceOpen;
     sinceOpen = [];
     for (const bar of buffered) applyBar(bar);
-    if (opts && opts.fit) chart.timeScale().fitContent();
+    if (fitNext) chart.timeScale().fitContent();
+    fitNext = false;
     lastGaps = page.gaps;
     lastIncomplete = page.candles.filter((c) => c.incomplete).length;
     lastCandleCount = page.candles.length;
@@ -364,7 +368,7 @@
       lastMsgAt = Date.now();
       feed = null;
       renderState();
-      loadHistory({ fit: false }); // every (re)connect: what closed meanwhile is fetched again
+      loadHistory(); // every (re)connect: what closed meanwhile is fetched again
     };
     socket.onmessage = (e) => {
       if (sel !== selSeq) return;
@@ -377,14 +381,14 @@
         if (wasDown && m.connected) {
           // The feed is back. The gap row gets its final end with the next database batch.
           clearTimeout(reloadTimer);
-          reloadTimer = setTimeout(() => loadHistory({ fit: false }), 2500);
+          reloadTimer = setTimeout(loadHistory, 2500);
         }
         renderState();
         return;
       }
       if (m.type === "lagged") {
         setNote("lagged", { n: m.skipped }, 8);
-        loadHistory({ fit: false });
+        loadHistory();
         return;
       }
       growPrecision(m);
@@ -423,10 +427,11 @@
     lastCandleCount = 1; // do not say "no candles" before the first answer
     series.applyOptions({ priceFormat: { type: "price", precision: 2, minMove: 0.01 } });
     series.setData([]);
-    setNote("");
+    setNote(null);
     renderGaps();
     renderState();
-    loadHistory({ fit: true }); // at once, not only when the socket opens: the history works without it
+    fitNext = true;
+    loadHistory(); // at once, not only when the socket opens: the history works without it
     connectWs(selSeq);
   }
 

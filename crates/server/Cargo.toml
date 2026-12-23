@@ -44,6 +44,6 @@ url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process", "io-util"] }
 proptest = "1"
 rust_decimal_macros = "1"

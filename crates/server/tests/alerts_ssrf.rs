@@ -1,8 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use candlewire_server::alerts::{check_webhook_shape, is_public_ip, resolve_public, AlertError};
+use candlewire_server::alerts::{
+    check_webhook_shape, is_public_ip, resolve_public, webhook_client, AlertError,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -140,4 +145,58 @@ fn a_host_that_is_written_in_a_tricky_way_is_still_checked() {
         assert!(check_webhook_shape(url).is_err(), "{url} must be refused");
     }
     assert!(check_webhook_shape("https://[2606:4700:4700::1111]/hook").is_ok());
+}
+
+/// Answers every connection with 204 and counts them.
+async fn small_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                .await;
+        }
+    });
+    (addr, calls)
+}
+
+/// The proxy variables are read from the environment, so the check runs in a process of its own.
+#[tokio::test]
+async fn a_proxy_from_the_environment_does_not_get_the_webhook() {
+    let (hook, hook_calls) = small_server().await;
+    let (proxy, proxy_calls) = small_server().await;
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "webhook_call_for_the_proxy_test"])
+        .env("CW_TEST_HOOK", hook.to_string())
+        .env("HTTP_PROXY", format!("http://{proxy}"))
+        .env("http_proxy", format!("http://{proxy}"))
+        .env("ALL_PROXY", format!("http://{proxy}"))
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(proxy_calls.load(Ordering::SeqCst), 0, "the proxy was used");
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1, "the pinned address");
+}
+
+/// Does nothing on its own; the test above starts it with the variables set.
+#[tokio::test]
+async fn webhook_call_for_the_proxy_test() {
+    let Ok(hook) = std::env::var("CW_TEST_HOOK") else {
+        return;
+    };
+    let addr: std::net::SocketAddr = hook.parse().unwrap();
+    candlewire_server::install_crypto();
+    let client = webhook_client(Some("hooks.example.com"), addr).unwrap();
+    let url = format!("http://hooks.example.com:{}/hook", addr.port());
+    let answer = client.post(url).body("{}").send().await.unwrap();
+    assert_eq!(answer.status().as_u16(), 204);
 }

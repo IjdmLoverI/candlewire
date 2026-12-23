@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test as base, type Page } from "@playwright/test";
+import { expect, test as base, type Page, type WebSocketRoute } from "@playwright/test";
 
 /** Every test also fails on a page error or a console error (a CSP block, an uncaught exception). */
 const test = base.extend<{ pageProblems: string[] }>({
@@ -276,4 +276,156 @@ test("the Ukrainian page is Ukrainian in every visible word", async ({ page }) =
   const allowed = new Set(["Candlewire", "Telegram", "TradingView", "Lightweight", "Charts", "UTC", "BTC", "ETH", "USD", "UK", "EN", "Copyright", "Inc", "English"]);
   const english = words.flatMap((w) => w.split(/[^A-Za-z]+/)).filter((w) => w.length > 2 && !allowed.has(w));
   expect(english, "English words left on the Ukrainian page").toEqual([]);
+});
+
+// ---------------------------------------------------------------- a server made by the test
+
+type Feed = { ws: WebSocketRoute | null; sockets: number; timer?: ReturnType<typeof setInterval>; state: Record<string, unknown>; status: () => void; send: (v: unknown) => void };
+
+/** Seconds and prices chosen by the test; the times are now, so the ages on the page stay small. */
+function candle(open_ms: number, close: string, extra: Record<string, unknown> = {}) {
+  return { exchange: "replay", symbol: "BTC/USD", interval: "1s", open_ms, open: close, high: close, low: close, close, volume: "1", trades: 1, first_ts_ms: open_ms, last_ts_ms: open_ms + 500, closed: false, incomplete: false, ...extra };
+}
+
+/** Replaces the page's socket: nothing arrives except what the test sends, and a feed status every second. */
+async function madeUpFeed(page: Page): Promise<Feed> {
+  const feed: Feed = {
+    ws: null,
+    sockets: 0,
+    state: {},
+    send: (v) => feed.ws?.send(JSON.stringify(v)),
+    status: () => {
+      const now = Date.now();
+      feed.send({ type: "status", connected: true, subscribed: true, stuck: false, error: null, last_trade_ms: now, last_change_ms: now - 60_000, now_ms: now, ...feed.state });
+    },
+  };
+  await page.routeWebSocket(/\/ws/, (ws) => {
+    feed.ws = ws;
+    feed.sockets += 1;
+    feed.status();
+    clearInterval(feed.timer);
+    feed.timer = setInterval(feed.status, 1000);
+  });
+  page.on("close", () => clearInterval(feed.timer));
+  return feed;
+}
+
+/** Answers every history request from `answer`, with the number of the request (from 1). */
+async function madeUpHistory(page: Page, answer: (n: number) => { candles: unknown[]; gaps?: unknown[] }) {
+  const calls = { n: 0 };
+  await page.route("**/api/candles*", async (route) => {
+    calls.n += 1;
+    const page_ = answer(calls.n);
+    await route.fulfill({ json: { candles: page_.candles, next_before: null, gaps: page_.gaps ?? [] } });
+  });
+  return calls;
+}
+
+const second = () => Math.floor(Date.now() / 1000) * 1000;
+const cw = <T,>(page: Page, what: "buffered" | "priceFormat" | "bars") => page.evaluate((w) => (window as any).__cw[w](), what) as Promise<T>;
+type Bar = { time: number; close?: number };
+
+test("an outage while the page is open leaves a note and a hole in the chart", async ({ page }) => {
+  const t0 = second() - 60_000;
+  const old = [candle(t0, "100"), candle(t0 + 1000, "101")];
+  const gap = { exchange: "replay", symbol: "BTC/USD", from_ms: t0 + 2000, to_ms: t0 + 12_000, reason: "disconnected" };
+  let after = false;
+  const feed = await madeUpFeed(page);
+  await madeUpHistory(page, () => (after ? { candles: [...old, candle(t0 + 12_000, "102")], gaps: [gap] } : { candles: old }));
+  await page.goto("/");
+  await expect(page.locator("#last")).toContainText("Last 101");
+  await expect(page.locator("#gaps")).toBeEmpty();
+  feed.state = { connected: false };
+  await expect(page.locator("#status")).toContainText("Exchange feed down since", { timeout: 10_000 });
+  after = true;
+  feed.state = {};
+  await expect(page.locator("#gaps")).toContainText("No data from", { timeout: 10_000 });
+  await expect(page.locator("#gaps")).toContainText("connection lost");
+  const [x0, x1, x12] = await page.evaluate((from) => [0, 1, 12].map((i) => (window as any).__cw.xOf(from + i) as number), t0 / 1000);
+  expect((x12 - x1) / (x1 - x0), "ten empty places before the next candle").toBeCloseTo(11, 1);
+});
+
+test("live candles are not kept in memory after the history has loaded", async ({ page }) => {
+  const t0 = second();
+  const feed = await madeUpFeed(page);
+  await madeUpHistory(page, () => ({ candles: [candle(t0, "100")] }));
+  await page.goto("/");
+  await expect(page.locator("#last")).toContainText("Last 100");
+  for (let i = 1; i <= 500; i++) feed.send(candle(t0, `${100 + i}`, { last_ts_ms: t0 + 500 + i }));
+  await expect(page.locator("#last")).toContainText("Last 600");
+  expect(await cw<number>(page, "buffered")).toBe(0);
+});
+
+test("cheap prices are shown with all their decimals", async ({ page }) => {
+  const t0 = second();
+  const feed = await madeUpFeed(page);
+  await madeUpHistory(page, () => ({ candles: [candle(t0, "0.081", { low: "0.08123" })] }));
+  await page.goto("/");
+  await expect(page.locator("#last")).toContainText("Last 0.081");
+  expect(await cw(page, "priceFormat")).toMatchObject({ precision: 5 });
+  feed.send(candle(t0 + 1000, "0.081234"));
+  await expect(page.locator("#last")).toContainText("Last 0.081234");
+  expect(await cw(page, "priceFormat"), "a live price can need more decimals").toMatchObject({ precision: 6 });
+});
+
+test("the focus stays in the alert list while it refreshes, and after a remove", async ({ page }) => {
+  await madeUpFeed(page);
+  await ready(page);
+  await page.locator("#a-direction").selectOption("below");
+  for (const price of ["0.03", "0.04"]) {
+    await page.locator("#a-price").fill(price);
+    await page.getByRole("button", { name: "Add alert" }).click();
+    await expect(page.locator("#alerts")).toContainText(price);
+  }
+  const second_ = page.locator("#alerts button").nth(1);
+  const id = await second_.getAttribute("data-alert-id");
+  const same = page.locator(`#alerts button[data-alert-id="${id}"]`);
+  await second_.focus();
+  await page.waitForResponse((r) => r.url().endsWith("/api/alerts") && r.request().method() === "GET", { timeout: 10_000 });
+  await page.waitForResponse((r) => r.url().endsWith("/api/alerts") && r.request().method() === "GET", { timeout: 10_000 });
+  await expect(same).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(same).toHaveCount(0);
+  await expect(page.locator("#alerts button").first()).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#alerts button")).toHaveCount(0);
+  await expect(page.locator("#alert-title")).toBeFocused();
+});
+
+test("a late trade changes its own candle, not the last price", async ({ page }) => {
+  const t0 = second() - 5000;
+  const feed = await madeUpFeed(page);
+  await madeUpHistory(page, () => ({ candles: [candle(t0, "100"), candle(t0 + 1000, "101")] }));
+  await page.goto("/");
+  await expect(page.locator("#last")).toContainText("Last 101");
+  feed.send(candle(t0, "99", { last_ts_ms: t0 + 900 }));
+  await expect.poll(async () => (await cw<Bar[]>(page, "bars")).map((b) => b.close)).toEqual([99, 101]);
+  await expect(page.locator("#last")).toContainText("Last 101");
+  // The closing message of a candle the history did not have yet counts too.
+  feed.send(candle(t0 + 2000, "103", { closed: true }));
+  await expect(page.locator("#last")).toContainText("Last 103");
+  expect((await cw<Bar[]>(page, "bars")).map((b) => b.close)).toEqual([99, 101, 103]);
+});
+
+test("without the live socket the page still shows the history", async ({ page }) => {
+  await madeUpHistory(page, () => ({ candles: [candle(second(), "100")] }));
+  await page.routeWebSocket(/\/ws/, (ws) => ws.close({ code: 1013 }));
+  await page.goto("/");
+  await expect(page.locator("#last")).toContainText("Last 100");
+  await expect(page.locator("#status")).toHaveText("Reconnecting…");
+});
+
+test("a page that fell behind says so, long enough to read it", async ({ page }) => {
+  const t0 = second();
+  const feed = await madeUpFeed(page);
+  const calls = await madeUpHistory(page, () => ({ candles: [candle(t0, "100")] }));
+  await page.goto("/");
+  await expect(page.locator("#last")).toContainText("Last 100");
+  await expect(page.locator("#status")).toHaveText("Replay data");
+  await expect.poll(() => calls.n).toBe(2); // once at the selection, once when the socket opened
+  feed.send({ type: "lagged", skipped: 500 });
+  await expect.poll(() => calls.n).toBe(3);
+  await page.waitForTimeout(3000);
+  await expect(page.locator("#note")).toContainText("fell behind and skipped 500 updates");
+  await expect(page.locator("#note")).toBeEmpty({ timeout: 10_000 });
 });

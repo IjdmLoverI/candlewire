@@ -224,6 +224,19 @@ pub fn check_webhook_shape(text: &str) -> Result<Url, AlertError> {
     Ok(url)
 }
 
+/// The client for one webhook call: `host` is pinned to the address that was checked.
+pub fn webhook_client(host: Option<&str>, addr: SocketAddr) -> reqwest::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        // An environment proxy would resolve the name itself and skip the pinned address.
+        .no_proxy();
+    if let Some(host) = host {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build()
+}
+
 /// Resolves the host and returns an address that is allowed. Every resolved address must be public.
 pub async fn resolve_public(url: &Url) -> Result<SocketAddr, AlertError> {
     let port = url.port_or_known_default().unwrap_or(443);
@@ -706,15 +719,7 @@ impl AlertService {
         let parsed = check_webhook_shape(url).map_err(|e| e.to_string())?;
         // Resolve again now and pin the connection to the address we checked (DNS can change).
         let addr = resolve_public(&parsed).await.map_err(|e| e.to_string())?;
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            // An environment proxy would resolve the name itself and skip the pinned address.
-            .no_proxy();
-        if let Some(host) = parsed.host_str() {
-            builder = builder.resolve(host, addr);
-        }
-        let client = builder.build().map_err(|e| e.to_string())?;
+        let client = webhook_client(parsed.host_str(), addr).map_err(|e| e.to_string())?;
         let r = client
             .post(parsed)
             .json(&serde_json::json!({
