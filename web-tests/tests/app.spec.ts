@@ -112,7 +112,7 @@ test("the page switches to Ukrainian and back", async ({ page }) => {
   await ready(page);
   await page.locator("#lang").click();
   await expect(page.locator("#alert-title")).toHaveText("Цінові сповіщення");
-  await expect(page.locator("#status")).toHaveText("Дані повтору");
+  await expect(page.locator("#status")).toHaveText("Згенеровані дані");
   await page.reload();
   await expect(page.locator("#alert-title")).toHaveText("Цінові сповіщення");
   await page.locator("#lang").click();
@@ -256,8 +256,8 @@ test("the Ukrainian page is Ukrainian in every visible word", async ({ page }) =
   await page.getByRole("button", { name: "Add alert" }).click();
   await expect(page.locator("#outbox li").first()).toContainText("replay data", { timeout: 20_000 });
   await page.locator("#lang").click();
-  await expect(page.locator("#status")).toHaveText("Дані повтору");
-  await expect(page.locator("#outbox li").first()).toContainText("дані повтору");
+  await expect(page.locator("#status")).toHaveText("Згенеровані дані");
+  await expect(page.locator("#outbox li").first()).toContainText("згенеровані дані");
   const words = await page.evaluate(() => {
     const out: string[] = [];
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);

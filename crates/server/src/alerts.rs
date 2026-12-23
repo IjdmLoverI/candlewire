@@ -273,6 +273,12 @@ struct Triggered {
     price: Decimal,
 }
 
+/// Takes one alert out of the queue by its id. Its owner may have removed it while it was being
+/// written, so the head of the queue can already be another alert, which must stay.
+fn take_out(queue: &mut VecDeque<Triggered>, id: &str) {
+    queue.retain(|t| t.alert.id != id);
+}
+
 enum Fired {
     /// Saved. The outbox line has this id.
     Done(i64),
@@ -571,7 +577,7 @@ impl AlertService {
             };
             match attempt {
                 Ok(Ok(done)) => {
-                    self.queue().pop_front();
+                    take_out(&mut self.queue(), &t.alert.id);
                     if let Fired::Done(outbox_id) = done {
                         self.deliver(t, outbox_id);
                     }
@@ -760,4 +766,38 @@ fn alert_from_row(r: &sqlx::postgres::PgRow, with_fired: bool) -> Result<Alert, 
             None
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triggered(id: &str) -> Triggered {
+        Triggered {
+            alert: Alert {
+                id: id.into(),
+                client: "c".into(),
+                owner: "o".into(),
+                exchange: "kraken".into(),
+                symbol: "BTC/USD".into(),
+                direction: Direction::Above,
+                price: Decimal::ONE,
+                target: Target::Outbox,
+                created_ms: 0,
+                fired_ms: None,
+            },
+            price: Decimal::ONE,
+        }
+    }
+
+    #[test]
+    fn an_alert_removed_while_it_is_written_does_not_take_the_next_one_along() {
+        let mut queue: VecDeque<Triggered> = ["b", "c"].map(triggered).into();
+        // "a" was at the head when its write began; its owner has removed it since.
+        take_out(&mut queue, "a");
+        assert_eq!(queue.len(), 2);
+        take_out(&mut queue, "b");
+        let left: Vec<&str> = queue.iter().map(|t| t.alert.id.as_str()).collect();
+        assert_eq!(left, ["c"]);
+    }
 }

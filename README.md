@@ -67,7 +67,7 @@ CI runs all of it, plus `cargo deny`, the Docker image, and browser tests agains
 - **Engine:** gaps, clock handling with fake time (host clock 90 s ahead or behind, a feed 90 s late, a clean restart with a slow connect, the first start), a stalled or failing database, a row the database refuses.
 - **Real binary, real PostgreSQL:** SIGTERM stops cleanly; SIGKILL in the middle of a feed plus a restart gives exactly the candles of an uninterrupted run (every column of the table except the exchange and the symbol, which do not change in the test), when the exchange repeats its last 50 trades and fewer than 50 arrive between two writes.
 - **API:** paging, alert rules, a browser that stops reading, message and socket limits, `/healthz`, SSRF address checks.
-- **Page:** layout at 10 widths and 2 heights in both languages, axe accessibility, the alert flow, a Ukrainian page with no English words left, a failed remove, prices typed with a comma.
+- **Page:** layout at 10 widths and 2 heights in both languages, axe accessibility, the alert flow, a Ukrainian page with no English words left, a failed remove, prices typed with a comma, an outage while the page is open (note and hole in the chart), a page that fell behind, a refused socket, the focus in a list that refreshes.
 
 No test calls a real exchange.
 
