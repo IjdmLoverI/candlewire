@@ -1,0 +1,46 @@
+# One command: docker compose up   ->   http://localhost:3350
+# Demo mode: generated "replay" prices, so it works offline. For live prices from Kraken:
+#   CANDLEWIRE_SOURCES=kraken docker compose up
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: candlewire
+      POSTGRES_PASSWORD: candlewire
+      POSTGRES_DB: candlewire
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U candlewire"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3350}:3350"
+    environment:
+      DATABASE_URL: postgres://candlewire:candlewire@db:5432/candlewire
+      CANDLEWIRE_SOURCES: ${CANDLEWIRE_SOURCES:-replay}
+      CANDLEWIRE_SYMBOLS: ${CANDLEWIRE_SYMBOLS:-BTC/USD,ETH/USD}
+      CANDLEWIRE_REPLAY_RATE: ${CANDLEWIRE_REPLAY_RATE:-20}
+      CANDLEWIRE_SILENCE_SECS: ${CANDLEWIRE_SILENCE_SECS:-30}
+      CANDLEWIRE_ALLOW_WEBHOOKS: ${CANDLEWIRE_ALLOW_WEBHOOKS:-false}
+      CANDLEWIRE_TELEGRAM_TOKEN: ${CANDLEWIRE_TELEGRAM_TOKEN:-}
+      CANDLEWIRE_TRUSTED_PROXY: ${CANDLEWIRE_TRUSTED_PROXY:-}
+      CANDLEWIRE_WS_PER_IP: ${CANDLEWIRE_WS_PER_IP:-20}
+      CANDLEWIRE_ALERTS_PER_MIN: ${CANDLEWIRE_ALERTS_PER_MIN:-10}
+      CANDLEWIRE_ALERTS_PER_IP: ${CANDLEWIRE_ALERTS_PER_IP:-20}
+      CANDLEWIRE_RETENTION_1S_DAYS: ${CANDLEWIRE_RETENTION_1S_DAYS:-2}
+      CANDLEWIRE_RETENTION_1M_DAYS: ${CANDLEWIRE_RETENTION_1M_DAYS:-30}
+      RUST_LOG: ${RUST_LOG:-info}
+    mem_limit: 512m
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+volumes:
+  pgdata:

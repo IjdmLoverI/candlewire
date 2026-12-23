@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Candlewire</title>
+  <meta name="description" content="Live market prices as candles. Read-only demo, no trading.">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip" href="#chart-section" data-i18n="skip">Skip to the chart</a>
+  <header class="top">
+    <h1>Candlewire</h1>
+    <div class="top-right">
+      <span id="status" class="badge" role="status" aria-live="polite"><span id="status-text"></span><span id="status-age" aria-hidden="true"></span></span>
+      <button id="lang" type="button" class="ghost" aria-label="Language">UK</button>
+    </div>
+  </header>
+
+  <p id="replay-banner" class="banner" hidden data-i18n="replayBanner">Replay data: these prices are generated, not real. Nothing here is trading advice.</p>
+
+  <main>
+    <section id="chart-section" aria-labelledby="chart-title">
+      <h2 id="chart-title" class="sr" data-i18n="chartTitle">Chart</h2>
+      <div class="controls">
+        <label>
+          <span data-i18n="market">Market</span>
+          <select id="symbol"></select>
+        </label>
+        <fieldset class="seg">
+          <legend class="sr" data-i18n="interval">Candle length</legend>
+          <label><input type="radio" name="interval" value="1s" checked><span>1s</span></label>
+          <label><input type="radio" name="interval" value="1m"><span>1m</span></label>
+        </fieldset>
+        <p id="last" class="last" aria-live="off"></p>
+      </div>
+      <div id="chart" role="group" aria-label="Candlestick chart" data-i18n-label="chartLabel"></div>
+      <p id="tz" class="muted" data-i18n="tz">All times on this page are UTC.</p>
+      <p id="note" class="muted" role="status"></p>
+      <p id="gaps" class="muted"></p>
+    </section>
+
+    <section aria-labelledby="alert-title" class="card">
+      <h2 id="alert-title" tabindex="-1" data-i18n="alertsTitle">Price alerts</h2>
+      <form id="alert-form" novalidate>
+        <label>
+          <span data-i18n="when">Tell me when the price goes</span>
+          <select id="a-direction">
+            <option value="above" data-i18n="above">above</option>
+            <option value="below" data-i18n="below">below</option>
+          </select>
+        </label>
+        <label>
+          <span data-i18n="price">Price</span>
+          <input id="a-price" inputmode="decimal" autocomplete="off" required>
+        </label>
+        <label id="a-target-wrap" hidden>
+          <span data-i18n="sendTo">Send to</span>
+          <select id="a-target"><option value="outbox" data-i18n="outbox">Outbox on this page</option></select>
+        </label>
+        <label id="a-extra-wrap" hidden>
+          <span id="a-extra-label"></span>
+          <input id="a-extra" autocomplete="off">
+        </label>
+        <button type="submit" id="a-submit" data-i18n="addAlert">Add alert</button>
+      </form>
+      <p id="a-msg" class="muted" role="status"></p>
+      <p id="alerts-note" class="muted"></p>
+      <ul id="alerts" class="list"></ul>
+    </section>
+
+    <section aria-labelledby="outbox-title" class="card">
+      <h2 id="outbox-title" data-i18n="outboxTitle">Outbox</h2>
+      <p id="outbox-note" class="muted"></p>
+      <ul id="outbox" class="list"></ul>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span data-i18n="footerNote">Read-only prices. No trading, no keys, no advice.</span>
+    <span><span data-i18n="footerCharts">Charts:</span> <a href="https://www.tradingview.com/" rel="noopener">TradingView Lightweight Charts&trade;</a>, Copyright &copy; 2026 TradingView, Inc. <a href="/vendor/LICENSE-lightweight-charts.txt" data-i18n="footerLicence">Licence</a></span>
+  </footer>
+  <script src="/vendor/lightweight-charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

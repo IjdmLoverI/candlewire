@@ -1,0 +1,13 @@
+{
+  "name": "candlewire-web-tests",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Browser tests for the Candlewire page, run against the app started with docker compose (replay data).",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.11.0",
+    "@playwright/test": "1.57.0"
+  }
+}
