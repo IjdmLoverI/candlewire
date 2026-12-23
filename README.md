@@ -4,7 +4,7 @@ A small Rust service that turns public exchange trades into live 1-second and 1-
 
 It is my own portfolio project, not client work. **It only reads public prices. It does not trade, it holds no exchange keys, and it gives no advice or predictions.**
 
-![The page at 1440 px: live candles, an alert and the outbox](docs/screenshots/1440.png)
+![Live one-minute candles from Coinbase, with three price alerts](docs/screenshots/1440.png)
 
 ## Try it
 
